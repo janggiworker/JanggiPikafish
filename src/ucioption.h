@@ -51,6 +51,7 @@ class Option {
             operator std::string() const;
     bool    operator==(const char*) const;
     bool    operator!=(const char*) const;
+    const std::string& get_type() const { return type; }
 
     friend std::ostream& operator<<(std::ostream&, const OptionsMap&);
 

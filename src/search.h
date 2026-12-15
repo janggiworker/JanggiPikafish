@@ -177,7 +177,7 @@ struct LimitsType {
     LimitsType() {
         time[WHITE] = time[BLACK] = inc[WHITE] = inc[BLACK] = npmsec = movetime = TimePoint(0);
         movestogo = depth = mate = perft = infinite = 0;
-        nodes                                       = 0;
+        nodes = softNodes                           = 0;
         ponderMode                                  = false;
     }
 
@@ -186,7 +186,7 @@ struct LimitsType {
     std::vector<std::string> searchmoves;
     TimePoint                time[COLOR_NB], inc[COLOR_NB], npmsec, movetime, startTime;
     int                      movestogo, depth, mate, perft, infinite;
-    u64                      nodes;
+    u64                      nodes, softNodes;
     bool                     ponderMode;
 };
 
@@ -299,6 +299,21 @@ class Worker {
     bool is_mainthread() const { return threadIdx == 0; }
 
     void ensure_network_replicated();
+
+    void setup_for_search(const Position& pos, const LimitsType& lim, const RootMoves& rms) {
+        limits          = lim;
+        nodes           = 0;
+        bestMoveChanges = 0;
+        nmpMinPly       = 0;
+        rootDepth       = 0;
+        rootMoves       = rms;
+        rootPos.set(pos);
+        rootPos.copy_state_infos(pos);
+    }
+
+    const RootMoves& root_moves() const { return rootMoves; }
+    u64              nodes_count() const { return nodes.load(std::memory_order_relaxed); }
+    Depth            completed_depth() const { return rootDepth; }
 
     // Public because they need to be updatable by the stats
     ButterflyHistory mainHistory;

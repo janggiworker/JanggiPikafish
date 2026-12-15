@@ -113,6 +113,11 @@ void TimeManagement::init(Search::LimitsType& limits,
     TimePoint timeLeft = std::max(TimePoint(1), limits.time[us] + limits.inc[us] * (mtg - 1)
                                                   - moveOverhead * (2 + mtg));
 
+    // Scale time usage by Slow Mover option (default 100 = unchanged)
+    TimePoint slowMover = TimePoint(options["Slow Mover"]);
+    if (slowMover != 100)
+        timeLeft = std::max(TimePoint(1), slowMover * timeLeft / 100);
+
     // x basetime (+ z increment)
     // If there is a healthy increment, timeLeft can exceed the actual available
     // game time for the current move, so also cap to a percentage of available game time.

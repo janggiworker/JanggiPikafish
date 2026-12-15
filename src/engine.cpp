@@ -98,13 +98,48 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
       "Ponder", Option(false));
 
     options.add(  //
-      "MultiPV", Option(1, 1, MAX_MOVES));
+      "MultiPV", Option(1, 1, 500));
+
+    options.add("Skill Level", Option(20, -20, 20));
 
     options.add("Move Overhead", Option(10, 0, 5000));
 
+    options.add("Slow Mover", Option(100, 10, 1000));
+
     options.add("nodestime", Option(0, 0, 10000));
 
+    options.add("UCI_Chess960", Option(false));
+
+    options.add("UCI_AnalyseMode", Option(false));
+
+    options.add("UCI_LimitStrength", Option(false));
+
+    options.add("UCI_Elo", Option(1350, 500, 2850));
+
     options.add("UCI_ShowWDL", Option(false));
+
+    options.add("usemillisec", Option(true));
+
+    options.add(
+      "UCI_Variant",
+      Option("janggimodern var janggi var janggimodern var janggitraditional var janggicasual",
+             "janggimodern", [](const Option& o) {
+                 const std::string val = std::string(o);
+                 if (CurrentProtocol == XBOARD_PROTOCOL)
+                     sync_cout
+                       << "setup (PH.R.AE..K.C.ph.r.ae..k.c.) 9x10+0_janggi "
+                          "rhea1aehr/4k4/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/4K4/RHEA1AEHR w - - 0 1"
+                       << sync_endl;
+                 else
+                     sync_cout
+                       << "info string variant " << val
+                       << " files 9 ranks 10 pocket 0 template janggi startpos "
+                          "rnba1abnr/4k4/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/4K4/RNBA1ABNR w - - 0 1"
+                       << sync_endl;
+                 return std::nullopt;
+             }));
+
+    options.add("Use NNUE", Option(true));
 
     options.add(  //
       "EvalFile", Option(EvalFileDefaultName, [this](const Option& o) {
@@ -117,9 +152,14 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     resize_threads();
 }
 
-std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth depth) {
-    verify_network();
+u64 Engine::perft(Depth depth) {
+    std::unique_ptr<Position> p = std::make_unique<Position>();
+    p->set(pos);
+    p->copy_state_infos(pos);
+    return Benchmark::perft<true>(*p, depth);
+}
 
+std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth depth) {
     return Benchmark::perft(fen, depth);
 }
 
@@ -164,6 +204,7 @@ void Engine::wait_for_search_finished() { threads.main_thread()->wait_for_search
 
 std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
                                                      const std::vector<std::string>& moves) {
+    moveHistory.clear();
     auto err = pos.set(fen);
     if (err.has_value())
         return err;
@@ -176,9 +217,61 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
             return PositionSetError("Illegal move: " + move);
 
         pos.do_move(m);
+        moveHistory.push_back(m);
     }
 
     return std::nullopt;
+}
+
+void Engine::apply_move(Move m) {
+    if (m == Move::none())
+        return;
+    pos.do_move(m);
+    moveHistory.push_back(m);
+}
+
+bool Engine::undo_move() {
+    if (moveHistory.empty())
+        return false;
+    pos.undo_move(moveHistory.back());
+    moveHistory.pop_back();
+    return true;
+}
+
+std::string Engine::highlight(const std::string& sqStr) const {
+    Bitboard captures = 0, quiets = 0;
+    for (const auto& m : MoveList<ALL>(pos))
+    {
+        if (m.is_pass())
+            continue;
+        Square from = m.from_sq(), to = m.to_sq();
+        if (UCIEngine::square(from) == sqStr)
+        {
+            if (pos.capture(m))
+                captures |= to;
+            else
+                quiets |= to;
+        }
+    }
+
+    std::ostringstream ss;
+    for (Rank r = RANK_9;; --r)
+    {
+        for (File f = FILE_A; f <= FILE_I; ++f)
+        {
+            int emptyCnt = 0;
+            for (; f <= FILE_I && !((captures | quiets) & make_square(f, r)); ++f)
+                ++emptyCnt;
+            if (emptyCnt)
+                ss << emptyCnt;
+            if (f <= FILE_I)
+                ss << ((captures & make_square(f, r)) ? 'R' : 'Y');
+        }
+        if (r == RANK_0)
+            break;
+        ss << '/';
+    }
+    return ss.str();
 }
 
 // modifiers

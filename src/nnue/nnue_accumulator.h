@@ -16,17 +16,14 @@
   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Class for difference calculation of NNUE evaluation function
-
 #ifndef NNUE_ACCUMULATOR_H_INCLUDED
 #define NNUE_ACCUMULATOR_H_INCLUDED
 
 #include <array>
-#include <cstddef>
-#include <cstring>
+#include <cassert>
 
-#include "../types.h"
 #include "../misc.h"
+#include "../types.h"
 #include "nnue_architecture.h"
 #include "nnue_common.h"
 
@@ -37,81 +34,51 @@ class Position;
 namespace Stockfish::Eval::NNUE {
 
 class FeatureTransformer;
+class Network;
 
-// Class that holds the result of affine transformation of input features,
-// combined K6H4 + Threats
-struct alignas(CacheLineSize) Accumulator {
-    std::array<std::array<i16, L1>, COLOR_NB> accumulation;
-    std::array<bool, COLOR_NB>                computed = {};
+// Accumulator state for one ply in the search stack
+struct AccumulatorState : public Dirties {
+    alignas(CacheLineSize) std::array<std::array<i16, TransformedFeatureDimensions>, COLOR_NB>
+      accumulation;
+    alignas(CacheLineSize) std::array<std::array<i32, PSQTBuckets>, COLOR_NB> psqtAccumulation;
+    std::array<bool, COLOR_NB> computed;
+
+    void reset(const DirtyPiece& dp) noexcept {
+        dirtyPiece = dp;
+        computed.fill(false);
+    }
 };
 
-
-// AccumulatorCaches struct provides per-thread accumulator caches, where each
-// cache contains multiple entries for each of the possible king squares.
-// When the accumulator needs to be refreshed, the cached entry is used to more
-// efficiently update the accumulator, instead of rebuilding it from scratch.
-// This idea was first described by Luecx (author of Koivisto) and
-// is commonly referred to as "Finny Tables".
+// 9-square palace FinnyTable cache (per thread, 2 perspectives x 9 palace squares = 18 entries)
 struct AccumulatorCaches {
+    struct Entry {
+        alignas(CacheLineSize) std::array<i16, TransformedFeatureDimensions> accumulation;
+        alignas(CacheLineSize) std::array<i32, PSQTBuckets> psqtAccumulation;
+        std::array<Bitboard, COLOR_NB>      byColorBB;
+        std::array<Bitboard, PIECE_TYPE_NB> byTypeBB;
+        std::array<Piece, SQUARE_NB>        board;
 
-    // clang-format off
-    static constexpr u8 KingCacheMaps[SQUARE_NB] = {
-      0,  0,  0,  6,  0,  3,  0,  0,  0,
-      0,  0,  0,  7,  1,  4,  0,  0,  0,
-      0,  0,  0,  8,  2,  5,  0,  0,  0,
-      0,  0,  0,  0,  0,  0,  0,  0,  0,
-      0,  0,  0,  0,  0,  0,  0,  0,  0,
-      0,  0,  0,  0,  0,  0,  0,  0,  0,
-      0,  0,  0,  0,  0,  0,  0,  0,  0,
-      0,  0,  0,  8,  2,  5,  0,  0,  0,
-      0,  0,  0,  7,  1,  4,  0,  0,  0,
-      0,  0,  0,  6,  0,  3,  0,  0,  0,
-    };
-    // clang-format on
-
-    template<typename Network>
-    AccumulatorCaches(const Network& network) {
-        clear(network);
-    }
-
-    struct alignas(CacheLineSize) Entry {
-        std::array<BiasType, L1>     accumulation;
-        std::array<Piece, SQUARE_NB> pieces;
-        Bitboard                     pieceBB;
-
-        // To initialize a refresh entry, we set all its bitboards empty,
-        // so we put the biases in the accumulation, without any weights on top
-        void clear(const std::array<BiasType, L1>& biases) {
-            accumulation = biases;
-            std::memset(reinterpret_cast<std::byte*>(this) + offsetof(Entry, pieces), 0,
-                        sizeof(Entry) - offsetof(Entry, pieces));
-        }
+        void clear(const FeatureTransformer& ft);
     };
 
-    template<typename Network>
-    void clear(const Network& network) {
-        for (auto& entries2D : entries)
-            for (auto& entries1D : entries2D)
-                for (auto& entry : entries1D)
-                    entry.clear(network.featureTransformer.biases);
-    }
+    explicit AccumulatorCaches(const Network& network) { clear(network); }
 
-    auto&       operator[](int psqBlock) { return entries[psqBlock]; }
-    const auto& operator[](int psqBlock) const { return entries[psqBlock]; }
+    void clear(const Network& network);
 
-    std::array<std::array<std::array<Entry, COLOR_NB>, 9 + 3>, PSQFeatureSet::NumBlocks> entries;
-};
-
-
-struct AccumulatorState: public Accumulator, Dirties {
-    PSQFeatureSet::BlockState blockBefore;
+    std::array<std::array<Entry, FeatureSet::NumKingBuckets>, COLOR_NB> entries;
 };
 
 class AccumulatorStack {
    public:
-    static constexpr usize MaxSize = MAX_PLY + 1;
+    static constexpr usize MaxSize = MAX_PLY + 10;
 
-    [[nodiscard]] const AccumulatorState& latest() const noexcept;
+    AccumulatorStack() :
+        size(1) {
+        reset();
+    }
+
+    const AccumulatorState& latest() const noexcept { return accumulators[size - 1]; }
+    AccumulatorState&       mut_latest() noexcept { return accumulators[size - 1]; }
 
     void     reset() noexcept;
     Dirties& push(const Position& pos) noexcept;
@@ -119,41 +86,20 @@ class AccumulatorStack {
 
     void evaluate(const Position&           pos,
                   const FeatureTransformer& featureTransformer,
-                  // Silence spurious warning on GCC 10
-                  [[maybe_unused]] AccumulatorCaches& cache) noexcept;
+                  AccumulatorCaches&        cache) noexcept;
 
    private:
-    [[nodiscard]] AccumulatorState& mut_latest() noexcept;
+    usize find_last_usable_accumulator(Color perspective) const noexcept;
 
     void evaluate_side(Color                     perspective,
                        const Position&           pos,
                        const FeatureTransformer& featureTransformer,
-                       // Silence spurious warning on GCC 10
-                       [[maybe_unused]] AccumulatorCaches& cache,
-                       usize                               last_usable_accum) noexcept;
-
-    [[nodiscard]] usize find_last_usable_accumulator(Color           perspective,
-                                                     const Position& pos) const noexcept;
-
-    void forward_update_incremental(Color                     perspective,
-                                    const Position&           pos,
-                                    const FeatureTransformer& featureTransformer,
-                                    const usize               begin) noexcept;
-
-    void backward_update_incremental(Color                     perspective,
-                                     const Position&           pos,
-                                     const FeatureTransformer& featureTransformer,
-                                     const usize               end) noexcept;
-
-    void forward_update_incremental_both(const Position&           pos,
-                                         const FeatureTransformer& featureTransformer,
-                                         usize                     white_begin,
-                                         usize                     black_begin) noexcept;
+                       AccumulatorCaches&        cache) noexcept;
 
     std::array<AccumulatorState, MaxSize> accumulators;
-    usize                                 size = 1;
+    usize                                 size;
 };
 
 }  // namespace Stockfish::Eval::NNUE
 
-#endif  // NNUE_ACCUMULATOR_H_INCLUDED
+#endif  // #ifndef NNUE_ACCUMULATOR_H_INCLUDED

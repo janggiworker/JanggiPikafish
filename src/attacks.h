@@ -76,57 +76,100 @@ using SquarePairBB = std::array<SquareBB, SQUARE_NB>;
 extern const SquarePairBB LineBB;
 extern const SquarePairBB BetweenBB;
 extern const SquarePairBB inverse_RayPassBB;
-extern const SquarePairBB LeaperPassBB;
 
-// horizontal/vertical line passing through s1 and s2
+// Horizontal, vertical, or palace-diagonal line passing through s1 and s2
 inline Bitboard line_bb(Square s1, Square s2) {
     assert(is_ok(s1) && is_ok(s2));
     return LineBB[s1][s2];
 }
 
-// horizontal/vertical line segment or knight blocking square
-// between s1 and s2, excluding s1 but including s2
+// Line segment or horse/elephant blocking leg squares
+// between s1 and s2, excluding s1 but including s2.
+// For asymmetric leapers (horse/elephant), these are the legs of a piece at s2 attacking s1.
 inline Bitboard between_bb(Square s1, Square s2) {
     assert(is_ok(s1) && is_ok(s2));
     return BetweenBB[s1][s2];
 }
 
-// horizontal/vertical ray beyond s2 in the direction from s1 to s2,
-// excluding both s1 and s2
+// Ray beyond s2 in the direction from s1 to s2, excluding both s1 and s2
 inline Bitboard ray_pass_bb(Square s1, Square s2) {
     assert(is_ok(s1) && is_ok(s2));
     return inverse_RayPassBB[s2][s1];
 }
 
-inline Bitboard leaper_pass_bb(Square s1, Square s2) {
-
-    assert(is_ok(s1) && is_ok(s2));
-    return LeaperPassBB[s1][s2];
-}
-
-// Returns true if the squares s1, s2 and s3 are aligned either on a
-// straight or on a diagonal line.
+// Returns true if the squares s1, s2 and s3 are aligned on an orthogonal or palace-diagonal line.
 inline bool aligned(Square s1, Square s2, Square s3) { return bool(line_bb(s1, s2) & s3); }
 
-// Returns the squares attacked by pawns of the given color
-// from the given square.
+// Palace diagonal lookup tables for the 10 palace diagonal squares
+inline constexpr auto PalaceDiagAdj = [] {
+    std::array<Bitboard, SQUARE_NB> t{};
+    t[SQ_E1] = square_bb(SQ_D0) | square_bb(SQ_F0) | square_bb(SQ_D2) | square_bb(SQ_F2);
+    t[SQ_D0] = t[SQ_F0] = t[SQ_D2] = t[SQ_F2] = square_bb(SQ_E1);
+    t[SQ_E8] = square_bb(SQ_D7) | square_bb(SQ_F7) | square_bb(SQ_D9) | square_bb(SQ_F9);
+    t[SQ_D7] = t[SQ_F7] = t[SQ_D9] = t[SQ_F9] = square_bb(SQ_E8);
+    return t;
+}();
+
+inline constexpr auto PalaceDiagOpp = [] {
+    std::array<Bitboard, SQUARE_NB> t{};
+    t[SQ_D0] = square_bb(SQ_F2);
+    t[SQ_F2] = square_bb(SQ_D0);
+    t[SQ_F0] = square_bb(SQ_D2);
+    t[SQ_D2] = square_bb(SQ_F0);
+    t[SQ_D7] = square_bb(SQ_F9);
+    t[SQ_F9] = square_bb(SQ_D7);
+    t[SQ_F7] = square_bb(SQ_D9);
+    t[SQ_D9] = square_bb(SQ_F7);
+    return t;
+}();
+
+inline constexpr auto PalaceDiagCenterSq = [] {
+    std::array<Square, SQUARE_NB> t{};
+    for (int s = 0; s < SQUARE_NB; ++s)
+        t[s] = SQ_NONE;
+    t[SQ_D0] = t[SQ_F0] = t[SQ_D2] = t[SQ_F2] = SQ_E1;
+    t[SQ_D7] = t[SQ_F7] = t[SQ_D9] = t[SQ_F9] = SQ_E8;
+    return t;
+}();
+
+sf_always_inline constexpr Bitboard palace_diag_rook_attacks(Square s, Bitboard occupied) {
+    if (!(PalaceDiagBB & s))
+        return 0;
+    Bitboard b = PalaceDiagAdj[s];
+    if (PalaceDiagCornerBB & s)
+        if (!(occupied & PalaceDiagCenterSq[s]))
+            b |= PalaceDiagOpp[s];
+    return b;
+}
+
+sf_always_inline constexpr Bitboard
+palace_diag_cannon_reach(Square s, Bitboard occupied, Bitboard cannons) {
+    if (!(PalaceDiagCornerBB & s))
+        return 0;
+    return ((occupied & ~cannons) & PalaceDiagCenterSq[s]) ? PalaceDiagOpp[s] : Bitboard(0);
+}
+
+// Korean Janggi Soldier (Pawn) outgoing attacks: forward + sideways on all ranks + palace diagonal forward
 template<Color C>
 constexpr Bitboard pawn_attacks_bb(Square s) {
     Bitboard b      = square_bb(s);
-    Bitboard attack = shift(b, C == WHITE ? NORTH : SOUTH);
-    if ((C == WHITE && rank_of(s) > RANK_4) || (C == BLACK && rank_of(s) < RANK_5))
-        attack |= shift(b, WEST) | shift(b, EAST);
+    Bitboard attack = shift(b, C == WHITE ? NORTH : SOUTH) | shift(b, WEST) | shift(b, EAST);
+    if (PalaceDiagBB & s)
+        attack |= (shift(b, C == WHITE ? NORTH_EAST : SOUTH_EAST)
+                   | shift(b, C == WHITE ? NORTH_WEST : SOUTH_WEST))
+                & PalaceDiagBB;
     return attack;
 }
 
-// Returns the squares that if there is a pawn
-// of the given color in there, it can attack the square s.
+// Squares from which a Soldier (Pawn) of color C can attack square s
 template<Color C>
 constexpr Bitboard pawn_attacks_to_bb(Square s) {
     Bitboard b      = square_bb(s);
-    Bitboard attack = shift(b, C == WHITE ? SOUTH : NORTH);
-    if ((C == WHITE && rank_of(s) > RANK_4) || (C == BLACK && rank_of(s) < RANK_5))
-        attack |= shift(b, WEST) | shift(b, EAST);
+    Bitboard attack = shift(b, C == WHITE ? SOUTH : NORTH) | shift(b, WEST) | shift(b, EAST);
+    if (PalaceDiagBB & s)
+        attack |= (shift(b, C == WHITE ? SOUTH_EAST : NORTH_EAST)
+                   | shift(b, C == WHITE ? SOUTH_WEST : NORTH_WEST))
+                & PalaceDiagBB;
     return attack;
 }
 
@@ -137,6 +180,7 @@ constexpr Bitboard safe_destination(Square s, int step) {
     return is_ok(to) && distance(s, to) <= 2 ? square_bb(to) : Bitboard(0);
 }
 
+// Orthogonal sliding attack for ROOK and CANNON (used to populate orthogonal PEXT/magic tables)
 template<PieceType pt>
 constexpr Bitboard sliding_attack(Square sq, Bitboard occupied) {
     assert(pt == ROOK || pt == CANNON);
@@ -163,6 +207,7 @@ constexpr Bitboard sliding_attack(Square sq, Bitboard occupied) {
     return attack;
 }
 
+// Horse (KNIGHT / KNIGHT_TO) leg calculation
 template<PieceType pt>
 constexpr Bitboard lame_leaper_path(Direction d, Square s) {
     Bitboard b  = 0;
@@ -170,7 +215,6 @@ constexpr Bitboard lame_leaper_path(Direction d, Square s) {
     if (!is_ok(to) || distance(s, to) > 3)
         return b;
 
-    // If piece type is by knight attacks, swap the source and destination square
     if (pt == KNIGHT_TO)
     {
         std::swap(s, to);
@@ -194,15 +238,10 @@ constexpr Bitboard lame_leaper_path(Direction d, Square s) {
 
 template<PieceType pt>
 constexpr auto get_directions() {
-    std::array<Direction, 4> BishopDirections{2 * NORTH_EAST, 2 * SOUTH_EAST, 2 * SOUTH_WEST,
-                                              2 * NORTH_WEST};
     std::array<Direction, 8> KnightDirections{2 * SOUTH + WEST, 2 * SOUTH + EAST, SOUTH + 2 * WEST,
                                               SOUTH + 2 * EAST, NORTH + 2 * WEST, NORTH + 2 * EAST,
                                               2 * NORTH + WEST, 2 * NORTH + EAST};
-    if constexpr (pt == BISHOP)
-        return BishopDirections;
-    else
-        return KnightDirections;
+    return KnightDirections;
 }
 
 template<PieceType pt>
@@ -210,9 +249,6 @@ constexpr Bitboard lame_leaper_path(Square s) {
     Bitboard b = 0;
     for (const auto& d : get_directions<pt>())
         b |= lame_leaper_path<pt>(d, s);
-
-    if constexpr (pt == BISHOP)
-        b &= HalfBB[rank_of(s) > RANK_4];
     return b;
 }
 
@@ -225,10 +261,72 @@ constexpr Bitboard lame_leaper_attack(Square s, Bitboard occupied) {
         if (is_ok(to) && distance(s, to) < 3 && !(lame_leaper_path<pt>(d, s) & occupied))
             b |= to;
     }
-    if (pt == BISHOP)
-        b &= HalfBB[rank_of(s) > RANK_4];
     return b;
 }
+
+// Korean Janggi Elephant (BISHOP): full-board 3x2 asymmetric 2-leg leaper.
+// Compact L1-resident lookup table (90 entries, <= 8 targets each).
+struct ElephantOutEntry {
+    u8       count;
+    Square   to[8];
+    Bitboard legs[8];
+};
+
+inline constexpr auto ElephantOut = [] {
+    std::array<ElephantOutEntry, SQUARE_NB> tbl{};
+    constexpr int                           dfs[8] = {2, -2, 2, -2, 3, 3, -3, -3};
+    constexpr int                           drs[8] = {3, 3, -3, -3, 2, -2, 2, -2};
+
+    for (Square s = SQ_A0; s <= SQ_I9; ++s)
+    {
+        const int f = int(file_of(s));
+        const int r = int(rank_of(s));
+        u8        n = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const int tf = f + dfs[i];
+            const int tr = r + drs[i];
+            if (tf < 0 || tf >= int(FILE_NB) || tr < 0 || tr >= int(RANK_NB))
+                continue;
+
+            const int sf   = dfs[i] > 0 ? 1 : -1;
+            const int sr   = drs[i] > 0 ? 1 : -1;
+            Square    leg1 = SQ_NONE;
+            Square    leg2 = SQ_NONE;
+            if (dfs[i] == 2 || dfs[i] == -2)
+            {
+                leg1 = make_square(File(f), Rank(r + sr));
+                leg2 = make_square(File(f + sf), Rank(r + 2 * sr));
+            }
+            else
+            {
+                leg1 = make_square(File(f + sf), Rank(r));
+                leg2 = make_square(File(f + 2 * sf), Rank(r + sr));
+            }
+            tbl[s].to[n]   = make_square(File(tf), Rank(tr));
+            tbl[s].legs[n] = square_bb(leg1) | square_bb(leg2);
+            ++n;
+        }
+        tbl[s].count = n;
+    }
+    return tbl;
+}();
+
+sf_always_inline Bitboard bishop_attacks_bb(Square s, Bitboard occupied) {
+    const auto& e = ElephantOut[s];
+    Bitboard    b = 0;
+    for (u8 i = 0; i < e.count; ++i)
+        if (!(occupied & e.legs[i]))
+            b |= e.to[i];
+    return b;
+}
+
+inline constexpr auto OrthPseudoAttacks = [] {
+    std::array<Bitboard, SQUARE_NB> t{};
+    for (Square s = SQ_A0; s <= SQ_I9; ++s)
+        t[s] = sliding_attack<ROOK>(s, 0);
+    return t;
+}();
 
 inline constexpr auto PseudoAttacks = [] {
     std::array<std::array<Bitboard, SQUARE_NB>, PIECE_TYPE_NB + 3> PseudoAttacks{};
@@ -241,33 +339,31 @@ inline constexpr auto PseudoAttacks = [] {
         PseudoAttacks[PAWN_TO - 1][s1] = pawn_attacks_to_bb<WHITE>(s1);
         PseudoAttacks[PAWN_TO][s1]     = pawn_attacks_to_bb<BLACK>(s1);
 
-        PseudoAttacks[ROOK][s1]   = sliding_attack<ROOK>(s1, 0);
-        PseudoAttacks[BISHOP][s1] = lame_leaper_attack<BISHOP>(s1, 0);
+        PseudoAttacks[ROOK][s1]   = sliding_attack<ROOK>(s1, 0) | palace_diag_rook_attacks(s1, 0);
         PseudoAttacks[KNIGHT][s1] = lame_leaper_attack<KNIGHT>(s1, 0);
 
-        // Only generate pseudo attacks in the palace squares for king and advisor
-        for (int step : {NORTH, SOUTH, WEST, EAST})
-        {
-            if (Palace & s1)
-                PseudoAttacks[KING][s1] |= safe_destination(s1, step) & Palace;
-            // Unconstrained king
-            PseudoAttacks[KING + 3][s1] |= safe_destination(s1, step);
-        }
+        Bitboard bAtt = 0;
+        for (u8 i = 0; i < ElephantOut[s1].count; ++i)
+            bAtt |= ElephantOut[s1].to[i];
+        PseudoAttacks[BISHOP][s1] = bAtt;
 
-        for (int step : {NORTH_WEST, NORTH_EAST, SOUTH_WEST, SOUTH_EAST})
+        // Korean Janggi King and Advisor share identical movement inside the palace:
+        // 1 step orthogonally within Palace + 1 step diagonally along palace diagonal lines.
+        if (Palace & s1)
         {
-            if (Palace & s1)
-                PseudoAttacks[ADVISOR][s1] |= safe_destination(s1, step) & Palace;
-            // Unconstrained advisor
-            PseudoAttacks[ADVISOR + 1][s1] |= safe_destination(s1, step);
+            Bitboard pal = 0;
+            for (int step : {NORTH, SOUTH, WEST, EAST})
+                pal |= safe_destination(s1, step) & Palace;
+            pal |= palace_diag_rook_attacks(s1, AllSquares);  // 1-step diag neighbors only
+            PseudoAttacks[KING][s1]    = pal;
+            PseudoAttacks[ADVISOR][s1] = pal;
         }
     }
 
     return PseudoAttacks;
 }();
 
-// Returns the pseudo attacks of the given piece type
-// assuming an empty board.
+// Returns the pseudo attacks of the given piece type assuming an empty board.
 sf_always_inline constexpr Bitboard attacks_bb(PieceType pt, Square s, Color c = COLOR_NB) {
 
     assert(pt != KNIGHT_TO && ((pt != PAWN && pt != PAWN_TO) || c < COLOR_NB) && is_ok(s));
@@ -279,36 +375,52 @@ sf_always_inline constexpr Bitboard attacks_bb(PieceType pt, Square s, Color c =
         return PseudoAttacks[c == WHITE ? PAWN_TO - 1 : PAWN_TO][s];
 }
 
-// Returns the attacks by the given piece
-// assuming the board is occupied according to the passed Bitboard.
-// Sliding piece attacks do not continue passed an occupied square.
+// Symmetric Korean Janggi Cannon reach: all squares reachable by jumping exactly ONE
+// non-cannon hurdle along rank, file, or palace diagonal.
+// Does NOT mask out destination cannons (callers use `& ~cannons` for outgoing moves/captures,
+// or `& pieces(c, CANNON)` for incoming attackers).
+sf_always_inline Bitboard cannon_reach_bb(Square s, Bitboard occupied, Bitboard cannons) {
+    Bitboard att = magic(s, CANNON).attack_bb(occupied);
+    if (cannons & OrthPseudoAttacks[s])
+        att &= magic(s, CANNON).attack_bb(occupied & ~cannons);
+    if (PalaceDiagCornerBB & s)
+        att |= palace_diag_cannon_reach(s, occupied, cannons);
+    return att;
+}
+
+// Outgoing legal-pattern Korean Janggi Cannon attacks (both captures & quiets, never landing on a cannon)
+sf_always_inline Bitboard cannon_attacks_bb(Square s, Bitboard occupied, Bitboard cannons) {
+    return cannon_reach_bb(s, occupied, cannons) & ~cannons;
+}
+
+// Incoming Korean Janggi Elephant (BISHOP) attackers to square s from the given candidate bitboard
+sf_always_inline Bitboard bishop_to_attacks_bb(Square s, Bitboard occupied, Bitboard bishops) {
+    Bitboard cands = PseudoAttacks[BISHOP][s] & bishops;
+    Bitboard res   = 0;
+    while (cands)
+    {
+        Square from = pop_lsb(cands);
+        if (!((BetweenBB[s][from] ^ square_bb(from)) & occupied))
+            res |= from;
+    }
+    return res;
+}
+
+// Returns the attacks by the given piece assuming the board is occupied according to occupied.
+// Note: for CANNON, use cannon_reach_bb() / cannon_attacks_bb() because Janggi cannons depend on cannons BB.
 sf_always_inline Bitboard attacks_bb(PieceType pt, Square s, Bitboard occupied) {
 
-    assert(pt != PAWN && pt != PAWN_TO && is_ok(s));
+    assert(pt != PAWN && pt != PAWN_TO && pt != CANNON && is_ok(s));
 
     switch (pt)
     {
     case ROOK :
-    case CANNON :
+        return magic(s, ROOK).attack_bb(occupied) | palace_diag_rook_attacks(s, occupied);
     case BISHOP :
+        return bishop_attacks_bb(s, occupied);
     case KNIGHT :
     case KNIGHT_TO :
         return magic(s, pt).attack_bb(occupied);
-    default :
-        return PseudoAttacks[pt][s];
-    }
-}
-
-sf_always_inline constexpr Bitboard unconstrained_attacks_bb(PieceType pt, Square s) {
-
-    assert((pt == KING || pt == ADVISOR) && is_ok(s));
-
-    switch (pt)
-    {
-    case KING :
-        return PseudoAttacks[KING + 3][s];
-    case ADVISOR :
-        return PseudoAttacks[ADVISOR + 1][s];
     default :
         return PseudoAttacks[pt][s];
     }

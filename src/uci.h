@@ -19,10 +19,14 @@
 #ifndef UCI_H_INCLUDED
 #define UCI_H_INCLUDED
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "engine.h"
 #include "misc.h"
@@ -36,16 +40,18 @@ class Score;
 enum Square : u8;
 using Value = int;
 
-constexpr auto StartFEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
+constexpr auto StartFEN = "rnba1abnr/4k4/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/4K4/RNBA1ABNR w - - 0 1";
 
 class UCIEngine {
    public:
     UCIEngine(CommandLine cli);
+    ~UCIEngine();
 
     void loop();
 
     static int         to_cp(Value v, const Position& pos);
     static std::string format_score(const Score& s);
+    static std::string format_xboard_score(const Score& s);
     static std::string square(Square s);
     static std::string move(Move m);
     static std::string wdl(Value v, const Position& pos);
@@ -77,6 +83,27 @@ class UCIEngine {
     static void on_bestmove(std::string_view bestmove, std::string_view ponder);
 
     void init_search_update_listeners();
+
+    // XBoard/CECP protocol state & handlers
+    void process_xboard_command(std::string token, std::istringstream& is);
+    bool stop_xboard(bool abort = true);
+    void go_xboard(Search::LimitsType lim, bool moveAfter);
+    void ensure_xboard_ponder_thread();
+
+    Search::LimitsType      xbLimits{};
+    Color                   xbPlayColor        = COLOR_NB;
+    bool                    xbPost             = true;
+    bool                    xbAnalyze          = false;
+    bool                    xbMoveAfterSearch  = false;
+    bool                    xbPondering        = false;
+    Move                    xbPonderMove       = Move::none();
+    std::atomic<bool>       xbAborted{true};
+    std::mutex              xbStateMutex;
+    std::mutex              xbPonderMutex;
+    std::condition_variable xbPonderCv;
+    std::string             xbPendingPonder;
+    bool                    xbPonderThreadExit = false;
+    std::thread             xbPonderThread;
 
     [[noreturn]] void terminate_on_critical_error(const std::string& message);
 };

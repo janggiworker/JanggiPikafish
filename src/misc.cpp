@@ -177,8 +177,8 @@ std::string engine_version_info() {
 }
 
 std::string engine_info(bool to_uci) {
-    return engine_version_info() + (to_uci ? "\nid author " : " by ")
-         + "the Pikafish developers (see AUTHORS file)";
+    return "Janggi" + engine_version_info() + (to_uci ? "\nid author " : " by ")
+         + "the Pikafish & Janggi NNUE developers";
 }
 
 
@@ -642,6 +642,23 @@ std::stringstream read_compressed_nnue(const std::filesystem::path& fpath) {
     std::ifstream fin(fpath, std::ios::binary);
     if (!fin)
         return ss;
+
+    // Auto-detect zstd magic (0xFD2FB528 little-endian: 28 B5 2F FD) vs uncompressed raw .nnue
+    unsigned char magic[4] = {0, 0, 0, 0};
+    fin.read(reinterpret_cast<char*>(magic), 4);
+    const std::streamsize got = fin.gcount();
+    fin.clear();
+    fin.seekg(0, std::ios::beg);
+
+    const bool isZstd =
+      (got == 4 && magic[0] == 0x28 && magic[1] == 0xB5 && magic[2] == 0x2F && magic[3] == 0xFD);
+
+    if (!isZstd)
+    {
+        ss << fin.rdbuf();
+        return ss;
+    }
+
     std::vector<char> buffIn(ZSTD_DStreamInSize()), buffOut(ZSTD_DStreamOutSize());
     auto              dctxDeleter = [&](auto* p) {
         if (p)

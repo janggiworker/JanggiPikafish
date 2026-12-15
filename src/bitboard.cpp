@@ -31,7 +31,7 @@ std::string Bitboards::pretty(Bitboard b) {
         for (File f = FILE_A; f <= FILE_I; ++f)
             s += b & make_square(f, r) ? "| X " : "|   ";
 
-        s += "| " + std::to_string(r) + "\n+---+---+---+---+---+---+---+---+---+\n";
+        s += "| " + std::to_string(int(r) + 1) + "\n+---+---+---+---+---+---+---+---+---+\n";
 
         if (r == RANK_0)
             break;

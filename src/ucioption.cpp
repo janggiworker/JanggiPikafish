@@ -18,6 +18,8 @@
 
 #include "ucioption.h"
 
+#include "types.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -95,7 +97,7 @@ Option::Option(const char* v, OnChange f) :
 Option::Option(bool v, OnChange f) :
     type("check"),
     on_change(std::move(f)) {
-    defaultValue = currentValue = v ? "true" : "false";
+    defaultValue = currentValue = (v ? "true" : "false");
 }
 
 Option::Option(OnChange f) :
@@ -119,11 +121,11 @@ Option::Option(const char* v, const char* cur, OnChange f) :
 
 Option::operator int() const {
     assert(type == "check" || type == "spin");
-    return type == "spin" ? std::stoi(currentValue) : currentValue == "true";
+    return (type == "spin" ? std::stoi(currentValue) : currentValue == "true");
 }
 
 Option::operator std::string() const {
-    assert(type == "string");
+    assert(type == "string" || type == "combo");
     return currentValue;
 }
 
@@ -163,7 +165,8 @@ Option& Option::operator=(const std::string& v) {
         std::string        token;
         std::istringstream ss(defaultValue);
         while (ss >> token)
-            comboMap.add(token, Option());
+            if (!comboMap.count(token))
+                comboMap.add(token, Option());
         if (!comboMap.count(v) || v == "var")
             return *this;
     }
@@ -185,6 +188,44 @@ Option& Option::operator=(const std::string& v) {
 }
 
 std::ostream& operator<<(std::ostream& os, const OptionsMap& om) {
+    if (CurrentProtocol == XBOARD_PROTOCOL)
+    {
+        for (usize idx = 0; idx < om.options_map.size(); ++idx)
+            for (const auto& it : om.options_map)
+                if (it.second.idx == idx)
+                {
+                    if (it.first != "UCI_Variant" && it.first != "Threads" && it.first != "Hash")
+                    {
+                        const Option& o = it.second;
+                        os << "\nfeature option=\"" << it.first << " -" << o.type;
+
+                        if (o.type == "string")
+                            os << " " << o.defaultValue;
+                        else if (o.type == "check")
+                            os << " " << int(o.defaultValue == "true");
+                        else if (o.type == "spin")
+                            os << " " << stoi(o.defaultValue) << " " << o.min << " " << o.max;
+                        else if (o.type == "combo")
+                        {
+                            std::istringstream ss(o.defaultValue);
+                            std::string        tok;
+                            bool               first = true;
+                            while (ss >> tok)
+                            {
+                                if (tok == "var")
+                                    continue;
+                                os << (first ? " " : " /// ") << tok;
+                                first = false;
+                            }
+                        }
+
+                        os << "\"";
+                    }
+                    break;
+                }
+        return os;
+    }
+
     for (usize idx = 0; idx < om.options_map.size(); ++idx)
         for (const auto& it : om.options_map)
             if (it.second.idx == idx)

@@ -16,13 +16,9 @@
   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Constants used in NNUE evaluation function
-
 #ifndef NNUE_COMMON_H_INCLUDED
 #define NNUE_COMMON_H_INCLUDED
 
-#include <algorithm>
-#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -30,51 +26,52 @@
 
 #include "../misc.h"
 
-#if defined(USE_AVX2)
+#if defined(USE_AVX2) || defined(USE_AVX512)
     #include <immintrin.h>
-
 #elif defined(USE_SSE41)
     #include <smmintrin.h>
-
 #elif defined(USE_SSSE3)
     #include <tmmintrin.h>
-
 #elif defined(USE_SSE2)
     #include <emmintrin.h>
-
-#elif defined(USE_LASX)
-    #include <lasxintrin.h>
-    #include <lsxintrin.h>
-
-#elif defined(USE_LSX)
-    #include <lsxintrin.h>
-
 #elif defined(USE_NEON)
     #include <arm_neon.h>
 #endif
 
 namespace Stockfish::Eval::NNUE {
 
-using BiasType         = i16;
-using ThreatWeightType = i8;
-using WeightType       = i8;
-using IndexType        = u32;
+// Version of Fairy-Stockfish Janggi NNUE evaluation file (v20 & v19 both use 0x7AF32F20u)
+constexpr std::uint32_t Version = 0x7AF32F20u;
 
-// Version of the evaluation file
-constexpr u32 Version = 0x6A448AFAu;
-
-// Constant used in evaluation value calculation
-constexpr int WeightScaleBits = 6;
-constexpr int FtMaxVal        = 255;
-constexpr int HiddenOneVal    = 128;
+// Constants used in evaluation value calculation (exact match to Fairy-Stockfish)
+constexpr int           OutputScale     = 16;
+constexpr int           WeightScaleBits = 6;
+constexpr int           InputQA         = 255;
+constexpr std::uint32_t ScreluHashSalt  = 0x53435245u;
 
 // Size of cache line (in bytes)
-constexpr usize CacheLineSize = 64;
+constexpr std::size_t CacheLineSize = 64;
 
-constexpr usize MaxSimdWidth = 32;
+// SIMD width (in bytes)
+#if defined(USE_AVX2)
+constexpr std::size_t SimdWidth = 32;
+#elif defined(USE_SSE2)
+constexpr std::size_t SimdWidth = 16;
+#elif defined(USE_NEON)
+constexpr std::size_t SimdWidth = 16;
+#else
+constexpr std::size_t SimdWidth = 16;
+#endif
+
+constexpr std::size_t MaxSimdWidth = 32;
 
 // Type of input feature after conversion
-using TransformedFeatureType = u8;
+using TransformedFeatureType = std::uint8_t;
+using IndexType              = std::uint32_t;
+
+using BiasType       = std::int16_t;
+using WeightType     = std::int16_t;
+using PSQTWeightType = std::int32_t;
 
 // Round n up to be a multiple of base
 template<typename IntType>
@@ -82,10 +79,6 @@ constexpr IntType ceil_to_multiple(IntType n, IntType base) {
     return (n + base - 1) / base * base;
 }
 
-
-// Utility to read an integer (signed or unsigned, any size)
-// from a stream in little-endian order. We swap the byte order after the read if
-// necessary to return a result with the byte ordering of the compiling machine.
 template<typename IntType>
 inline IntType read_little_endian(std::istream& stream) {
     IntType result;
@@ -94,11 +87,11 @@ inline IntType read_little_endian(std::istream& stream) {
         stream.read(reinterpret_cast<char*>(&result), sizeof(IntType));
     else
     {
-        u8                            u[sizeof(IntType)];
-        std::make_unsigned_t<IntType> v = 0;
+        std::uint8_t                             u[sizeof(IntType)];
+        typename std::make_unsigned<IntType>::type v = 0;
 
         stream.read(reinterpret_cast<char*>(u), sizeof(IntType));
-        for (usize i = 0; i < sizeof(IntType); ++i)
+        for (std::size_t i = 0; i < sizeof(IntType); ++i)
             v = (v << 8) | u[sizeof(IntType) - i - 1];
 
         std::memcpy(&result, &v, sizeof(IntType));
@@ -107,16 +100,60 @@ inline IntType read_little_endian(std::istream& stream) {
     return result;
 }
 
-
-// Read integers in bulk from a little-endian stream.
-// This reads N integers from stream s and puts them in array out.
 template<typename IntType>
-inline void read_little_endian(std::istream& stream, IntType* out, usize count) {
+inline void write_little_endian(std::ostream& stream, IntType value) {
+    if (IsLittleEndian)
+        stream.write(reinterpret_cast<const char*>(&value), sizeof(IntType));
+    else
+    {
+        std::uint8_t                             u[sizeof(IntType)];
+        typename std::make_unsigned<IntType>::type v = value;
+
+        std::size_t i = 0;
+        if constexpr (sizeof(IntType) > 1)
+        {
+            for (; i + 1 < sizeof(IntType); ++i)
+            {
+                u[i] = static_cast<std::uint8_t>(v);
+                v >>= 8;
+            }
+        }
+        u[i] = static_cast<std::uint8_t>(v);
+        stream.write(reinterpret_cast<char*>(u), sizeof(IntType));
+    }
+}
+
+template<typename IntType>
+inline void read_little_endian(std::istream& stream, IntType* out, std::size_t count) {
     if (IsLittleEndian)
         stream.read(reinterpret_cast<char*>(out), sizeof(IntType) * count);
     else
-        for (usize i = 0; i < count; ++i)
+        for (std::size_t i = 0; i < count; ++i)
             out[i] = read_little_endian<IntType>(stream);
+}
+
+template<typename IntType>
+inline void write_little_endian(std::ostream& stream, const IntType* values, std::size_t count) {
+    if (IsLittleEndian)
+        stream.write(reinterpret_cast<const char*>(values), sizeof(IntType) * count);
+    else
+        for (std::size_t i = 0; i < count; ++i)
+            write_little_endian<IntType>(stream, values[i]);
+}
+
+// Hash helper used by LazyNumaReplicatedSystemWide
+inline void hash_combine(usize& seed, usize value) {
+    seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+}
+
+template<typename T>
+inline usize get_raw_data_hash(const T* data, usize count) {
+    usize        h = 0;
+    const u64*   p = reinterpret_cast<const u64*>(data);
+    const usize  n = (count * sizeof(T)) / sizeof(u64);
+    for (usize i = 0; i < n; ++i)
+        hash_combine(h, usize(p[i]));
+    return h;
 }
 
 }  // namespace Stockfish::Eval::NNUE

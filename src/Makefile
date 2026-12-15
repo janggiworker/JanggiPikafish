@@ -61,11 +61,11 @@ endif
 
 ### Executable name
 ifeq ($(target_windows),yes)
-	EXE = pikafish.exe
+	EXE = JanggiPikafish.exe
 else ifneq (,$(findstring wasm,$(ARCH)))
-	EXE = pikafish.js
+	EXE = JanggiPikafish.js
 else
-	EXE = pikafish
+	EXE = JanggiPikafish
 endif
 
 ### Installation dir definitions
@@ -549,10 +549,14 @@ ifeq ($(COMP),clang)
 	comp=clang
 	CXX=clang++
 	ifeq ($(target_windows),yes)
-		CXX=x86_64-w64-mingw32-clang++
+		ifneq ($(shell which x86_64-w64-mingw32-clang++ 2> /dev/null),)
+			CXX=x86_64-w64-mingw32-clang++
+		else
+			CXX=clang++
+		endif
 	endif
 
-	CXXFLAGS += -pedantic -Wextra -Wshadow -Wmissing-prototypes \
+	CXXFLAGS += -Wextra -Wshadow -Wmissing-prototypes \
 	            -Wconditional-uninitialized -flax-vector-conversions=none
 
 	ifeq ($(filter $(TARGET_KERNEL),Darwin OpenBSD FreeBSD),)
@@ -1059,10 +1063,10 @@ analyze: net config-sanity objclean
 	$(MAKE) -k ARCH=$(ARCH) COMP=$(COMP) ANALYZE_ONLY=yes $(notdir $(patsubst %.cpp,%.o,$(filter-out external/%,$(filter %.cpp,$(SRCS)))))
 
 ifeq ($(UNIVERSAL_BUILD),false)
-build: net config-sanity
+build: config-sanity
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) all
 
-profile-build: net config-sanity objclean profileclean
+profile-build: config-sanity objclean profileclean
 	@echo ""
 	@echo "Step 1/4. Building instrumented executable ..."
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) $(profile_make)
@@ -1167,7 +1171,7 @@ clean: objclean profileclean universalclean
 
 # clean binaries and objects
 objclean:
-	@rm -f pikafish pikafish.exe \
+	@rm -f pikafish pikafish.exe JanggiPikafish JanggiPikafish.exe \
 	  $(foreach ext,cmd cmd.tmp,$(addsuffix .$(ext),.pikafish .pikafish.exe .pikafish.js)) \
 	  $(foreach ext,cmd cmd.tmp,$(addprefix $(TEMP_DIR)/.,$(addsuffix .$(ext),$(OBJS) pikafish pikafish.exe pikafish.js))) \
 	  $(shell find . -name '*.o' -o -name '.*.o.cmd' -o -name '.*.o.cmd.tmp')
@@ -1202,7 +1206,7 @@ format:
 
 all: $(EXE)
 
-config-sanity: net
+config-sanity:
 	@echo ""
 	@echo "Config:" && \
 	echo "debug: '$(debug)'" && \
@@ -1398,7 +1402,7 @@ clang-profile-use:
 	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)pikafish.profdata" *.profraw
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
 	EXTRACXXFLAGS='-fprofile-use=$(scratch_prefix)pikafish.profdata' \
-	EXTRALDFLAGS='-fprofile-use ' \
+	EXTRALDFLAGS='-fprofile-use=$(scratch_prefix)pikafish.profdata' \
 	all
 
 gcc-profile-make:

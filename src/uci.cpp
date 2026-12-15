@@ -60,9 +60,10 @@ overload(Ts...) -> overload<Ts...>;
 
 void UCIEngine::print_info_string(std::string_view str) {
     sync_cout_start();
+    const char* prefix = (CurrentProtocol == XBOARD_PROTOCOL) ? "# " : "info string ";
     for (auto& line : split(str, "\n"))
         if (!is_whitespace(line))
-            std::cout << "info string " << line << '\n';
+            std::cout << prefix << line << '\n';
     sync_cout_end();
 }
 
@@ -78,13 +79,129 @@ UCIEngine::UCIEngine(CommandLine cli_) :
     init_search_update_listeners();
 }
 
+UCIEngine::~UCIEngine() {
+    {
+        std::lock_guard<std::mutex> lock(xbStateMutex);
+        stop_xboard(true);
+    }
+    if (xbPonderThread.joinable())
+    {
+        {
+            std::lock_guard<std::mutex> lock(xbPonderMutex);
+            xbPonderThreadExit = true;
+            xbPendingPonder.clear();
+        }
+        xbPonderCv.notify_one();
+        xbPonderThread.join();
+    }
+}
+
+void UCIEngine::ensure_xboard_ponder_thread() {
+    if (xbPonderThread.joinable())
+        return;
+
+    xbPonderThread = std::thread([this]() {
+        while (true)
+        {
+            {
+                std::unique_lock<std::mutex> lock(xbPonderMutex);
+                xbPonderCv.wait(lock, [this]() {
+                    return xbPonderThreadExit || !xbPendingPonder.empty();
+                });
+                if (xbPonderThreadExit)
+                    return;
+            }
+
+            // Wait for the previous search thread to finish without holding xbStateMutex
+            engine.wait_for_search_finished();
+
+            std::lock_guard<std::mutex> stateLock(xbStateMutex);
+            std::string                 ponderStr;
+            {
+                std::lock_guard<std::mutex> lock(xbPonderMutex);
+                if (xbPonderThreadExit || xbPendingPonder.empty())
+                    continue;
+                ponderStr = std::move(xbPendingPonder);
+                xbPendingPonder.clear();
+            }
+
+            if (CurrentProtocol != XBOARD_PROTOCOL || xbAnalyze || xbPondering
+                || !bool(engine.get_options()["Ponder"]) || xbPlayColor == COLOR_NB)
+                continue;
+
+            Move pm = to_move(engine.get_position(), ponderStr);
+            if (pm != Move::none())
+            {
+                sync_cout << "Hint: " << move(pm) << sync_endl;
+                engine.apply_move(pm);
+                xbPonderMove           = pm;
+                xbPondering            = true;
+                Search::LimitsType plim = xbLimits;
+                plim.ponderMode        = true;
+                go_xboard(plim, true);
+            }
+        }
+    });
+}
+
 void UCIEngine::init_search_update_listeners() {
-    engine.set_on_iter([](const auto& i) { on_iter(i); });
-    engine.set_on_update_no_moves([](const auto& i) { on_update_no_moves(i); });
-    engine.set_on_update_full(
-      [this](const auto& i) { on_update_full(i, engine.get_options()["UCI_ShowWDL"]); });
+    engine.set_on_iter([](const auto& i) {
+        if (CurrentProtocol != XBOARD_PROTOCOL)
+            on_iter(i);
+    });
+    engine.set_on_update_no_moves([](const auto& i) {
+        if (CurrentProtocol != XBOARD_PROTOCOL)
+            on_update_no_moves(i);
+    });
+    engine.set_on_update_full([this](const auto& i) {
+        if (CurrentProtocol == XBOARD_PROTOCOL)
+        {
+            if (xbPost)
+                sync_cout << i.depth << " " << format_xboard_score(i.score) << " "
+                          << (i.timeMs / 10) << " " << i.nodes << " " << i.selDepth << " " << i.nps
+                          << " " << i.tbHits << "\t " << i.pv << sync_endl;
+        }
+        else
+            on_update_full(i, engine.get_options()["UCI_ShowWDL"]);
+    });
     engine.set_on_start([]() {});
-    engine.set_on_bestmove([](const auto& bm, const auto& p) { on_bestmove(bm, p); });
+    engine.set_on_bestmove([this](const auto& bm, const auto& p) {
+        if (CurrentProtocol == XBOARD_PROTOCOL)
+        {
+            if (!xbAborted.exchange(true) && xbMoveAfterSearch && !xbAnalyze)
+            {
+                xbMoveAfterSearch = false;
+                if (bm == "(none)")
+                {
+                    const Position& curPos = engine.get_position();
+                    if (curPos.checkers())
+                        sync_cout << (curPos.side_to_move() == WHITE ? "0-1 {Black wins}"
+                                                                     : "1-0 {White wins}")
+                                  << sync_endl;
+                    else
+                        sync_cout << "1/2-1/2 {Draw}" << sync_endl;
+                }
+                else
+                {
+                    Move m = to_move(engine.get_position(), std::string(bm));
+                    if (m != Move::none())
+                        engine.apply_move(m);
+                    sync_cout << "move " << bm << sync_endl;
+
+                    if (bool(engine.get_options()["Ponder"]) && !p.empty() && p != "(none)")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(xbPonderMutex);
+                            xbPendingPonder = std::string(p);
+                        }
+                        xbPonderCv.notify_one();
+                    }
+                }
+            }
+        }
+        else
+            on_bestmove(bm, p);
+    });
     engine.set_on_verify_network([](const auto& s) { print_info_string(s); });
 }
 
@@ -108,7 +225,15 @@ void UCIEngine::loop() {
         is >> token;
 
         if (token == "quit" || token == "stop")
-            engine.stop();
+        {
+            if (CurrentProtocol == XBOARD_PROTOCOL)
+            {
+                std::lock_guard<std::mutex> lock(xbStateMutex);
+                stop_xboard(true);
+            }
+            else
+                engine.stop();
+        }
 
         // The GUI sends 'ponderhit' to tell that the user has played the expected move.
         // So, 'ponderhit' is sent if pondering was done on the same move that the user
@@ -119,10 +244,31 @@ void UCIEngine::loop() {
 
         else if (token == "uci")
         {
+            CurrentProtocol = UCI_PROTOCOL;
             sync_cout << "id name " << engine_info(true) << "\n"
                       << engine.get_options() << sync_endl;
 
             sync_cout << "uciok" << sync_endl;
+        }
+        else if (token == "xboard")
+        {
+            std::lock_guard<std::mutex> lock(xbStateMutex);
+            stop_xboard(true);
+            CurrentProtocol   = XBOARD_PROTOCOL;
+            xbLimits          = {};
+            xbPlayColor       = BLACK;
+            xbPost            = true;
+            xbAnalyze         = false;
+            xbMoveAfterSearch = false;
+            xbPondering       = false;
+            xbPonderMove      = Move::none();
+            engine.set_position(StartFEN, {});
+            ensure_xboard_ponder_thread();
+        }
+        else if (CurrentProtocol == XBOARD_PROTOCOL)
+        {
+            if (!token.empty() && token[0] != '#')
+                process_xboard_command(token, is);
         }
 
         else if (token == "setoption")
@@ -202,6 +348,8 @@ Search::LimitsType UCIEngine::parse_limits(std::istream& is) {
             is >> limits.depth;
         else if (token == "nodes")
             is >> limits.nodes;
+        else if (token == "softnodes" || token == "soft_nodes")
+            is >> limits.softNodes;
         else if (token == "movetime")
             is >> limits.movetime;
         else if (token == "mate")
@@ -475,11 +623,7 @@ void UCIEngine::setoption(std::istringstream& is) {
 }
 
 u64 UCIEngine::perft(const Search::LimitsType& limits) {
-    auto result = engine.perft(engine.fen(), limits.perft);
-    if (auto err = std::get_if<PositionSetError>(&result))
-        terminate_on_critical_error(err->what());
-
-    auto nodes = std::get<u64>(result);
+    auto nodes = engine.perft(limits.perft);
     sync_cout << "\nNodes searched: " << nodes << "\n" << sync_endl;
     return nodes;
 }
@@ -529,8 +673,8 @@ WinRateParams win_rate_params(const Position& pos) {
     constexpr double as[] = {220.59891365, -810.35730430, 928.68185198, 79.83955423};
     constexpr double bs[] = {61.99287416, -233.72674182, 325.85508322, -68.72720854};
 
-    double a = ((as[0] * m + as[1]) * m + as[2]) * m + as[3];
-    double b = ((bs[0] * m + bs[1]) * m + bs[2]) * m + bs[3];
+    double a = (((as[0] * m + as[1]) * m + as[2]) * m) + as[3];
+    double b = (((bs[0] * m + bs[1]) * m + bs[2]) * m) + bs[3];
 
     return {a, b};
 }
@@ -558,18 +702,22 @@ std::string UCIEngine::format_score(const Score& s) {
     return s.visit(format);
 }
 
-// Turns a Value to an integer centipawn number,
-// without treatment of mate and similar special scores.
-int UCIEngine::to_cp(Value v, const Position& pos) {
+std::string UCIEngine::format_xboard_score(const Score& s) {
+    const auto format = overload{
+      [](Score::Mate mate) -> std::string {
+          // Fairy-Stockfish XBoard mate convention: +/- (100000 + moves_to_mate)
+          int plies = mate.plies;
+          int v     = plies > 0 ? (XBOARD_VALUE_MATE + plies + 1) / 2
+                                : (-XBOARD_VALUE_MATE + plies - 1) / 2;
+          return std::to_string(v);
+      },
+      [](Score::InternalUnits units) -> std::string { return std::to_string(units.value); }};
 
-    // In general, the score can be defined via the WDL as
-    // (log(1/L - 1) - log(1/W - 1)) / (log(1/L - 1) + log(1/W - 1)).
-    // Based on our win_rate_model, this simply yields v / a.
-
-    auto [a, b] = win_rate_params(pos);
-
-    return int(std::round(100 * int(v) / a));
+    return s.visit(format);
 }
+
+// Turns a Value to an integer centipawn number matching Fairy-Stockfish janggimodern (v * 100 / 208).
+int UCIEngine::to_cp(Value v, const Position&) { return int(v) * 100 / PawnValueEg; }
 
 std::string UCIEngine::wdl(Value v, const Position& pos) {
     std::stringstream ss;
@@ -583,7 +731,9 @@ std::string UCIEngine::wdl(Value v, const Position& pos) {
 }
 
 std::string UCIEngine::square(Square s) {
-    return std::string{char('a' + file_of(s)), char('0' + rank_of(s))};
+    if (CurrentProtocol == XBOARD_PROTOCOL)
+        return std::string{char('a' + file_of(s)), char('0' + rank_of(s))};
+    return std::string(1, char('a' + file_of(s))) + std::to_string(int(rank_of(s)) + 1);
 }
 
 std::string UCIEngine::move(Move m) {
@@ -592,6 +742,9 @@ std::string UCIEngine::move(Move m) {
 
     if (m == Move::null())
         return "0000";
+
+    if (m.is_pass() && CurrentProtocol == XBOARD_PROTOCOL)
+        return "@@@@";
 
     Square from = m.from_sq();
     Square to   = m.to_sq();
@@ -610,11 +763,351 @@ std::string UCIEngine::to_lower(std::string str) {
 }
 
 Move UCIEngine::to_move(const Position& pos, std::string str) {
+    str = to_lower(std::move(str));
     for (const auto& m : MoveList<ALL>(pos))
+    {
         if (str == move(m))
             return m;
+        if (m.is_pass()
+            && (str == "@@@@" || str == "0000"
+                || str == square(m.from_sq()) + square(m.to_sq())))
+            return m;
+    }
 
     return Move::none();
+}
+
+bool UCIEngine::stop_xboard(bool abort) {
+    {
+        std::lock_guard<std::mutex> lock(xbPonderMutex);
+        xbPendingPonder.clear();
+    }
+    if (xbPondering)
+        abort = true;
+    if (abort)
+        xbAborted.store(true);
+    engine.stop();
+    engine.wait_for_search_finished();
+    bool aborted = abort && xbMoveAfterSearch && !xbPondering;
+    if (abort)
+        xbMoveAfterSearch = false;
+    if (xbPondering)
+    {
+        engine.undo_move();
+        xbPondering  = false;
+        xbPonderMove = Move::none();
+    }
+    return aborted;
+}
+
+void UCIEngine::go_xboard(Search::LimitsType lim, bool moveAfter) {
+    lim.startTime     = now();
+    xbMoveAfterSearch = moveAfter;
+    xbAborted.store(false);
+    engine.go(lim);
+}
+
+void UCIEngine::process_xboard_command(std::string token, std::istringstream& is) {
+    std::lock_guard<std::mutex> stateLock(xbStateMutex);
+
+    if (token == "protover")
+    {
+        sync_cout << "feature setboard=1 usermove=1 time=1 memory=1 smp=1 colors=0 draw=0 "
+                  << "highlight=1 name=0 sigint=0 ping=1 myname=\"" << engine_info(true)
+                  << "\" variants=\"janggi,janggimodern,janggitraditional,janggicasual\""
+                  << engine.get_options() << sync_endl;
+        sync_cout << "feature done=1" << sync_endl;
+    }
+    else if (token == "accepted" || token == "rejected" || token == "hover" || token == "put"
+             || token == "random" || token == "computer" || token == "name" || token == "rating"
+             || token == "nps")
+    {}
+    else if (token == "post")
+        xbPost = true;
+    else if (token == "nopost")
+        xbPost = false;
+    else if (token == "ping")
+    {
+        if (!(is >> token))
+            token = "";
+        sync_cout << "pong " << token << sync_endl;
+    }
+    else if (token == "lift")
+    {
+        if (is >> token)
+        {
+            if (xbPondering)
+                stop_xboard(true);
+            sync_cout << "highlight " << engine.highlight(token) << sync_endl;
+        }
+    }
+    else if (token == "new")
+    {
+        stop_xboard(true);
+        engine.search_clear();
+        engine.set_position(StartFEN, {});
+        xbPlayColor = ~engine.get_position().side_to_move();
+        xbAnalyze   = false;
+    }
+    else if (token == "variant")
+    {
+        stop_xboard(true);
+        if (is >> token)
+        {
+            std::istringstream ss("name UCI_Variant value " + token);
+            engine.get_options().setoption(ss);
+        }
+        engine.set_position(StartFEN, {});
+    }
+    else if (token == "force" || token == "result")
+    {
+        stop_xboard(true);
+        xbPlayColor = COLOR_NB;
+    }
+    else if (token == "?")
+    {
+        if (!xbPondering)
+            stop_xboard(false);
+    }
+    else if (token == "go")
+    {
+        stop_xboard(true);
+        xbPlayColor = engine.get_position().side_to_move();
+        go_xboard(xbLimits, true);
+    }
+    else if (token == "level" || token == "st" || token == "sd" || token == "time"
+             || token == "otim")
+    {
+        if (token == "level")
+        {
+            xbLimits.movetime = 0;
+            is >> xbLimits.movestogo;
+            std::string baseStr;
+            is >> baseStr;
+            int   num = 0;
+            usize idx = baseStr.find(':');
+            if (idx != std::string::npos)
+                num = std::stoi(baseStr.substr(0, idx)) * 60 + std::stoi(baseStr.substr(idx + 1));
+            else if (!baseStr.empty())
+                num = std::stoi(baseStr) * 60;
+            xbLimits.time[WHITE] = num * 1000;
+            xbLimits.time[BLACK] = num * 1000;
+            double inc           = 0.0;
+            if (is >> inc)
+            {
+                xbLimits.inc[WHITE] = TimePoint(inc * 1000);
+                xbLimits.inc[BLACK] = TimePoint(inc * 1000);
+            }
+        }
+        else if (token == "sd")
+            is >> xbLimits.depth;
+        else if (token == "st")
+        {
+            double sec = 0.0;
+            is >> sec;
+            xbLimits.movetime    = TimePoint(sec * 1000);
+            xbLimits.time[WHITE] = xbLimits.time[BLACK] = 0;
+        }
+        else if (token == "time")
+        {
+            int cs = 0;
+            is >> cs;
+            Color us = xbPlayColor != COLOR_NB ? xbPlayColor : engine.get_position().side_to_move();
+            if (!xbLimits.movetime)
+                xbLimits.time[us] = std::max(1, cs * 10);
+        }
+        else if (token == "otim")
+        {
+            int cs = 0;
+            is >> cs;
+            Color them =
+              xbPlayColor != COLOR_NB ? ~xbPlayColor : ~engine.get_position().side_to_move();
+            if (!xbLimits.movetime)
+                xbLimits.time[them] = std::max(1, cs * 10);
+        }
+    }
+    else if (token == "setboard")
+    {
+        stop_xboard(true);
+        std::string fen;
+        std::getline(is >> std::ws, fen);
+        if (fen.empty())
+            fen = StartFEN;
+
+        // Check if WinBoard sent setboard to indicate a pass move (preserving move history)
+        bool handledPass = false;
+        Move passMove    = to_move(engine.get_position(), "@@@@");
+        if (passMove != Move::none())
+        {
+            Position target;
+            if (!target.set(fen))
+            {
+                engine.apply_move(passMove);
+                if (engine.get_position().fen().substr(0, engine.get_position().fen().find(' '))
+                      == target.fen().substr(0, target.fen().find(' '))
+                    && engine.get_position().side_to_move() == target.side_to_move())
+                    handledPass = true;
+                else
+                    engine.undo_move();
+            }
+        }
+        if (!handledPass)
+        {
+            if (auto err = engine.set_position(fen, {}))
+                sync_cout << "tellusererror " << err->what() << sync_endl;
+        }
+
+        if (xbAnalyze)
+        {
+            Search::LimitsType alim{};
+            alim.infinite = 1;
+            go_xboard(alim, false);
+        }
+        else if (engine.get_position().side_to_move() == xbPlayColor)
+            go_xboard(xbLimits, true);
+    }
+    else if (token == "cores")
+    {
+        stop_xboard(true);
+        if (is >> token)
+        {
+            std::istringstream ss("name Threads value " + token);
+            engine.get_options().setoption(ss);
+        }
+    }
+    else if (token == "memory")
+    {
+        stop_xboard(true);
+        if (is >> token)
+        {
+            std::istringstream ss("name Hash value " + token);
+            engine.get_options().setoption(ss);
+        }
+    }
+    else if (token == "hard" || token == "easy")
+    {
+        std::istringstream ss(std::string("name Ponder value ") + (token == "hard" ? "true" : "false"));
+        engine.get_options().setoption(ss);
+    }
+    else if (token == "option")
+    {
+        std::string rest;
+        std::getline(is >> std::ws, rest);
+        usize eq = rest.find('=');
+        if (eq == std::string::npos)
+        {
+            if (rest == "Clear Hash")
+            {
+                stop_xboard(true);
+                engine.search_clear();
+            }
+        }
+        else
+        {
+            std::string name  = rest.substr(0, eq);
+            std::string value = rest.substr(eq + 1);
+            if (engine.get_options().count(name))
+            {
+                bool thinking = stop_xboard(true);
+                if (engine.get_options()[name].get_type() == "check")
+                    value = (value == "1" || value == "true") ? "true" : "false";
+                std::istringstream ss("name " + name + " value " + value);
+                engine.get_options().setoption(ss);
+                if (xbAnalyze)
+                {
+                    Search::LimitsType alim{};
+                    alim.infinite = 1;
+                    go_xboard(alim, false);
+                }
+                else if (thinking)
+                    go_xboard(xbLimits, true);
+            }
+        }
+    }
+    else if (token == "analyze")
+    {
+        stop_xboard(true);
+        xbAnalyze = true;
+        Search::LimitsType alim{};
+        alim.infinite = 1;
+        go_xboard(alim, false);
+    }
+    else if (token == "exit")
+    {
+        stop_xboard(true);
+        xbAnalyze = false;
+    }
+    else if (token == "undo")
+    {
+        stop_xboard(true);
+        engine.undo_move();
+        if (xbAnalyze)
+        {
+            Search::LimitsType alim{};
+            alim.infinite = 1;
+            go_xboard(alim, false);
+        }
+    }
+    else if (token == "remove")
+    {
+        stop_xboard(true);
+        engine.undo_move();
+        engine.undo_move();
+        if (xbAnalyze)
+        {
+            Search::LimitsType alim{};
+            alim.infinite = 1;
+            go_xboard(alim, false);
+        }
+    }
+    else if (token == "d")
+        sync_cout << engine.visualize() << sync_endl;
+    else if (token == "eval")
+        engine.trace_eval();
+    else if (token == "perft")
+    {
+        stop_xboard(true);
+        Search::LimitsType lim{};
+        is >> lim.perft;
+        perft(lim);
+    }
+    else
+    {
+        bool isMove = false;
+        if (token == "usermove")
+        {
+            is >> token;
+            isMove = true;
+        }
+
+        // Handle XBoard ponderhit seamlessly
+        if (xbPondering && xbPonderMove != Move::none() && to_lower(token) == move(xbPonderMove))
+        {
+            xbPondering  = false;
+            xbPonderMove = Move::none();
+            engine.set_ponderhit(false);
+            return;
+        }
+
+        stop_xboard(xbPondering);
+
+        Move m = to_move(engine.get_position(), token);
+        if (m != Move::none())
+        {
+            engine.apply_move(m);
+            if (xbAnalyze)
+            {
+                Search::LimitsType alim{};
+                alim.infinite = 1;
+                go_xboard(alim, false);
+            }
+            else if (engine.get_position().side_to_move() == xbPlayColor)
+                go_xboard(xbLimits, true);
+        }
+        else
+            sync_cout << (isMove ? "Illegal move: " : "Error (unknown command): ") << token
+                      << sync_endl;
+    }
 }
 
 void UCIEngine::on_update_no_moves(const Engine::InfoShort& info) {

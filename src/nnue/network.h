@@ -19,13 +19,14 @@
 #ifndef NETWORK_H_INCLUDED
 #define NETWORK_H_INCLUDED
 
+#include <array>
+#include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <iostream>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <filesystem>
 
 #include "../misc.h"
 #include "../types.h"
@@ -43,79 +44,60 @@ namespace Stockfish::Eval::NNUE {
 class AccumulatorStack;
 struct AccumulatorCaches;
 
-// The network must be a trivial type, i.e. the memory must be in-line.
-// This is required to allow sharing the network via shared memory, as
-// there is no way to run destructors.
+// Dual-architecture Janggi NNUE Network (auto-detects v20 SCReLU 512-32-32 and v19 CReLU 512-16-32).
+// Trivially copyable for Pikafish's NUMA/SHM replication.
 class Network {
    public:
-    Network() = default;
-
-    Network(const Network& other) = default;
-    Network(Network&& other)      = default;
-
-    Network& operator=(const Network& other) = default;
-    Network& operator=(Network&& other)      = default;
+    static constexpr u32 HashValueV20 =
+      FeatureTransformer::get_hash_value() ^ NetworkV20::get_hash_value();
+    static constexpr u32 HashValueV19 =
+      FeatureTransformer::get_hash_value_v19() ^ NetworkV19::get_hash_value();
 
     void load(const std::filesystem::path& rootDirectory,
               std::filesystem::path        evalfilePath,
               EvalFile&                    evalFile);
 
-    usize get_content_hash() const;
-
-    Value evaluate(const Position&    pos,
-                   AccumulatorStack&  accumulatorStack,
-                   AccumulatorCaches& cache) const;
-
+    std::optional<std::string> load(std::istream& stream);
 
     void verify(const std::function<void(std::string_view)>& f,
                 const EvalFile&                              evalFile,
                 std::filesystem::path                        evalfilePath) const;
 
+    Value evaluate(const Position&    pos,
+                   AccumulatorStack&  accumulatorStack,
+                   AccumulatorCaches& cache,
+                   bool               adjusted = true) const;
+
     NnueEvalTrace trace_evaluate(const Position&    pos,
                                  AccumulatorStack&  accumulatorStack,
                                  AccumulatorCaches& cache) const;
 
-    void load_external(const std::filesystem::path&, const std::filesystem::path&, EvalFile&);
+    usize get_content_hash() const;
+
+    bool is_legacy_v19() const { return isLegacyV19Net; }
+
+    FeatureTransformer featureTransformer;
+    alignas(CacheLineSize) NetworkV20 networkV20[LayerStacks];
+    alignas(CacheLineSize) NetworkV19 networkV19[LayerStacks];
+    bool isLegacyV19Net = false;
+    bool initialized    = false;
 
    private:
-    void initialize();
+    void load_external(const std::filesystem::path& dir,
+                       const std::filesystem::path& evalfilePath,
+                       EvalFile&                    evalFile);
 
-    std::optional<std::string> load(std::istream&);
-
-    bool read_header(std::istream&, u32*, std::string*) const;
-
-    bool read_parameters(std::istream&, std::string&);
-
-    int layer_stack(const Position& pos) const;
-
-    // Input feature converter
-    FeatureTransformer featureTransformer;
-
-    // Evaluation function
-    NetworkArchitecture network[LayerStacks];
-    u16                 layerStackFallback[RawLayerStacks];
-    u16                 layerStackIndex[RawLayerStacks];
-    IndexType           storedLayerStacks = 0;
-
-    bool initialized = false;
-
-    static constexpr u32 LayerStackTableHash = 0x5A7AB1E5u;
-
-    // Hash value of evaluation function structure
-    static constexpr u32 hash = FeatureTransformer::get_hash_value()
-                              ^ NetworkArchitecture::get_hash_value() ^ LayerStackTableHash;
-
-    friend struct AccumulatorCaches;
+    bool read_header(std::istream& stream, u32* hashValue, std::string* desc) const;
+    bool read_parameters(std::istream& stream, std::string& netDescription);
 };
-
 
 }  // namespace Stockfish::Eval::NNUE
 
 template<>
 struct std::hash<Stockfish::Eval::NNUE::Network> {
-    Stockfish::usize operator()(const Stockfish::Eval::NNUE::Network& network) const noexcept {
+    std::size_t operator()(const Stockfish::Eval::NNUE::Network& network) const noexcept {
         return network.get_content_hash();
     }
 };
 
-#endif
+#endif  // #ifndef NETWORK_H_INCLUDED

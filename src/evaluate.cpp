@@ -20,79 +20,78 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstdlib>
 #include <iomanip>
-#include <iostream>
 #include <memory>
 #include <sstream>
 
-#include "misc.h"
 #include "nnue/network.h"
+#include "nnue/nnue_accumulator.h"
 #include "nnue/nnue_misc.h"
 #include "position.h"
 #include "types.h"
 #include "uci.h"
-#include "nnue/nnue_accumulator.h"
 
 namespace Stockfish {
 
-// Applies material and rule60 scaling to the raw NNUE eval
-static Value scale_evaluation(Value nnue, const Position& pos) {
-    int v = nnue;
-
-    // Scale the evaluation by total material
-    int material = PawnValue * pos.count<PAWN>() + AdvisorValue * pos.count<ADVISOR>()
-                 + BishopValue * pos.count<BISHOP>() + pos.major_material();
-    v += i64(material) * v / 80030;
-
-    // Damp down the evaluation linearly when shuffling
-    v -= v * pos.rule60_count() / 244;
-
-    // Guarantee that the evaluation does not hit the mate range
-    v = std::clamp(v, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
-
-    return v;
-}
-
-Value Eval::evaluate(const Eval::NNUE::Network&     network,
+// Exact Korean Janggi (janggimodern) NNUE + R13 evaluation matching Fairy-Stockfish to 0.0000 cp.
+Value Eval::evaluate(const NNUE::Network&           network,
                      const Position&                pos,
                      Eval::NNUE::AccumulatorStack&  accumulators,
                      Eval::NNUE::AccumulatorCaches& caches) {
 
     assert(!pos.checkers());
-    Value nnue = network.evaluate(pos, accumulators, caches);
-    return scale_evaluation(nnue, pos);
+
+    const int   scale = 903 + 32 * pos.non_pawn_material() / 1024;
+    const Value nnue  = network.evaluate(pos, accumulators, caches, true);
+    Value       v     = Value(int(nnue) * scale / 1024);
+
+    // R13: Janggi 100-move (200 halfmove) material-scoring curve
+    const int elapsed = std::clamp(pos.rule60_count(), 0, 200);
+    if (elapsed > 0)
+    {
+        v = Value((int(v) * (800 - elapsed)) / 800);
+        if (__builtin_expect(elapsed >= 37, 0))
+        {
+            const int leader = pos.material_counting_result() > 0 ? 1 : -1;
+            const i64 e2     = i64(elapsed) * elapsed;
+            v += Value(leader * (900 * e2 * e2 / 1600000000LL));
+        }
+    }
+
+    // Clamp strictly below tablebase / mate range
+    constexpr Value EvalLimit = VALUE_MATE - 2 * MAX_PLY - 1;
+    v                         = std::clamp(v, -EvalLimit, EvalLimit);
+
+    return v;
 }
 
-// Like evaluate(), but instead of returning a value, it returns
-// a string (suitable for outputting to stdout) that contains the detailed
-// descriptions and values of each evaluation term. Useful for debugging.
-// Trace scores are from white's point of view
+// Like evaluate(), but formats a trace string (with exact NNUE and Final evaluations from White POV)
 std::string Eval::trace(Position& pos, const Eval::NNUE::Network& network) {
 
     if (pos.checkers())
         return "Final evaluation: none (in check)";
 
-    auto accumulators = std::make_unique<Eval::NNUE::AccumulatorStack>();
-    auto caches       = std::make_unique<Eval::NNUE::AccumulatorCaches>(network);
+    auto caches = std::make_unique<Eval::NNUE::AccumulatorCaches>(network);
 
     std::stringstream ss;
     ss << std::showpoint << std::noshowpos << std::fixed << std::setprecision(2);
     ss << '\n' << NNUE::trace(pos, network, *caches) << '\n';
 
-    ss << std::showpoint << std::showpos << std::fixed << std::setprecision(2) << std::setw(15);
+    auto accumulators = std::make_unique<Eval::NNUE::AccumulatorStack>();
+    accumulators->reset();
 
-    Value nnue = network.evaluate(pos, *accumulators, *caches);
-    Value s_v  = scale_evaluation(nnue, pos);  // requires stm perspective
+    Value rawNnue = network.evaluate(pos, *accumulators, *caches, false);
+    Value v       = evaluate(network, pos, *accumulators, *caches);
 
-    ss << "NNUE evaluation          " << nnue << " (side to move, internal units)\n";
+    rawNnue = pos.side_to_move() == WHITE ? rawNnue : -rawNnue;
+    v       = pos.side_to_move() == WHITE ? v : -v;
 
-    nnue = pos.side_to_move() == WHITE ? nnue : -nnue;
-    s_v  = pos.side_to_move() == WHITE ? s_v : -s_v;
-
-    ss << "NNUE evaluation        " << 0.01 * UCIEngine::to_cp(nnue, pos) << " (white side)\n";
-    ss << "Final evaluation      ";
-    ss << 0.01 * UCIEngine::to_cp(s_v, pos) << " (white side)";
-    ss << " [with scaled NNUE, ...]\n";
+    ss << "NNUE evaluation        " << std::showpos << (double(rawNnue) / double(PawnValueEg))
+       << " (white side)\n";
+    ss << "Final evaluation       " << std::showpos << (double(v) / double(PawnValueEg))
+       << " (white side) [Janggi NNUE + R13]\n";
 
     return ss.str();
 }

@@ -1,19 +1,11 @@
 /*
   Stockfish, a UCI chess playing engine derived from Glaurung 2.1
-  Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
+  Copyright (C) 2004-2022 The Stockfish developers (see AUTHORS file)
 
   Stockfish is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
   the Free Software Foundation, either version 3 of the License, or
   (at your option) any later version.
-
-  Stockfish is distributed in the hope that it will be useful,
-  but WITHOUT ANY WARRANTY; without even the implied warranty of
-  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-  GNU General Public License for more details.
-
-  You should have received a copy of the GNU General Public License
-  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 // Definition of layer AffineTransformSparseInput of NNUE evaluation function
@@ -21,455 +13,369 @@
 #ifndef NNUE_LAYERS_AFFINE_TRANSFORM_SPARSE_INPUT_H_INCLUDED
 #define NNUE_LAYERS_AFFINE_TRANSFORM_SPARSE_INPUT_H_INCLUDED
 
-#include <algorithm>
-#include <cstddef>
+#include <array>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
-
-#include "../../bitboard.h"
-#include "../../memory.h"
-#include "../simd.h"
+#include <memory>
 #include "../nnue_common.h"
-#include "../nnz_helper.h"
-
-/*
-  This file contains the definition for a fully connected layer (aka affine transform) with block sparse input.
-*/
 
 namespace Stockfish::Eval::NNUE::Layers {
 
-// Sparse input implementation
-template<IndexType InDims, IndexType OutDims>
-class AffineTransformSparseInput {
+  namespace DetailSparse {
+
+    struct alignas(CacheLineSize) NnzTable {
+      std::uint8_t idx[256][8];
+
+      constexpr NnzTable() : idx{} {
+        for (int m = 0; m < 256; ++m) {
+          int k = 0;
+          for (int b = 0; b < 8; ++b) {
+            if (m & (1 << b))
+              idx[m][k++] = static_cast<std::uint8_t>(b);
+          }
+        }
+      }
+    };
+
+    inline constexpr NnzTable kNnzTable{};
+
+    // Within each 32-byte AVX2 block, _mm256_packs_epi16 / _mm256_packus_epi16 places
+    // 64-bit qwords in order [0, 2, 1, 3]. Pre-permuting L1 input weights at load time
+    // eliminates all 32 runtime _mm256_permute4x64_epi64 instructions per evaluation.
+    constexpr IndexType permute_avx2_pack_idx(IndexType j) {
+      const IndexType block32 = j & ~IndexType(31);
+      const IndexType qword   = (j >> 3) & 3;
+      const IndexType rem8    = j & 7;
+      const IndexType mappedQ = (qword == 1) ? 2 : (qword == 2) ? 1 : qword;
+      return block32 | (mappedQ << 3) | rem8;
+    }
+
+  }  // namespace DetailSparse
+
+  // Affine transformation layer optimized for sparse uint8 inputs in [0, 127]
+  template <typename PreviousLayer, IndexType OutDims, bool PrePermuteAvx2 = true>
+  class AffineTransformSparseInput {
    public:
-    // Input/output type
-    using InputType  = u8;
-    using OutputType = i32;
+    using InputType = typename PreviousLayer::OutputType;
+    using OutputType = std::int32_t;
+    static_assert(std::is_same<InputType, std::uint8_t>::value, "");
 
-    // Number of input/output dimensions
-    static constexpr IndexType InputDimensions  = InDims;
+    static constexpr IndexType InputDimensions = PreviousLayer::OutputDimensions;
     static constexpr IndexType OutputDimensions = OutDims;
-
-    static_assert(OutputDimensions % 16 == 0,
-                  "Only implemented for OutputDimensions divisible by 16.");
-
     static constexpr IndexType PaddedInputDimensions =
-      ceil_to_multiple<IndexType>(InputDimensions, MaxSimdWidth);
-    static constexpr IndexType PaddedOutputDimensions =
-      ceil_to_multiple<IndexType>(OutputDimensions, MaxSimdWidth);
-
-#if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8))
+        ceil_to_multiple<IndexType>(InputDimensions, MaxSimdWidth);
     static constexpr IndexType ChunkSize = 4;
-#elif defined(USE_SSE2) && !defined(__VSX__)
-    // The PowerPC VSX build also sets USE_SSE2 and uses the dense weight layout.
-    static constexpr IndexType ChunkSize = 2;
-#else
-    static constexpr IndexType ChunkSize = 1;
+    static_assert(PaddedInputDimensions % ChunkSize == 0, "");
+    static constexpr IndexType NumInputChunks = PaddedInputDimensions / ChunkSize;
+
+#if defined(USE_AVX512)
+    static constexpr IndexType OutputSimdWidth = SimdWidth / 2;
+#elif defined(USE_AVX2) || defined(USE_SSSE3)
+    static constexpr IndexType OutputSimdWidth = SimdWidth / 4;
 #endif
 
-    using OutputBuffer = OutputType[PaddedOutputDimensions];
+    static constexpr std::size_t SelfBufferSize =
+        ceil_to_multiple(OutputDimensions * sizeof(OutputType), CacheLineSize);
+    static constexpr std::size_t BufferSize =
+        PreviousLayer::BufferSize + SelfBufferSize;
 
-    // Hash value embedded in the evaluation file
-    static constexpr u32 get_hash_value(u32 prevHash) {
-        u32 hashValue = 0xCC03DAE4u;
-        hashValue += OutputDimensions;
-        hashValue ^= prevHash >> 1;
-        hashValue ^= prevHash << 31;
-        return hashValue;
+    // Identical hash formula to AffineTransform so network structure hash stays standard
+    static constexpr std::uint32_t get_hash_value() {
+      std::uint32_t hashValue = 0xCC03DAE4u;
+      hashValue += OutputDimensions;
+      hashValue ^= PreviousLayer::get_hash_value() >> 1;
+      hashValue ^= PreviousLayer::get_hash_value() << 31;
+      return hashValue;
     }
 
-    static constexpr IndexType get_weight_index_scrambled(IndexType i) {
-        return (i / ChunkSize) % (PaddedInputDimensions / ChunkSize) * OutputDimensions * ChunkSize
-             + i / PaddedInputDimensions * ChunkSize + i % ChunkSize;
-    }
-
-    static constexpr IndexType get_weight_index(IndexType i) {
-#if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8) \
-     || defined(USE_RVV) || (defined(USE_SSE2) && !defined(__VSX__)))
-        return get_weight_index_scrambled(i);
+    static constexpr std::size_t map_weight_index(std::size_t i) {
+#if defined(USE_AVX512)
+      const IndexType outIdx = static_cast<IndexType>(i / PaddedInputDimensions);
+      const IndexType logicalIn = static_cast<IndexType>(i % PaddedInputDimensions);
+      return static_cast<std::size_t>((logicalIn / 4) * OutputDimensions * 4 + outIdx * 4 + (logicalIn % 4));
+#elif defined(USE_AVX2)
+      const IndexType outIdx = static_cast<IndexType>(i / PaddedInputDimensions);
+      const IndexType logicalIn = static_cast<IndexType>(i % PaddedInputDimensions);
+      const IndexType physIn = PrePermuteAvx2 ? DetailSparse::permute_avx2_pack_idx(logicalIn) : logicalIn;
+      return static_cast<std::size_t>((physIn / 4) * OutputDimensions * 4 + outIdx * 4 + (physIn % 4));
+#elif defined(USE_SSSE3)
+      return (i / 4) % (PaddedInputDimensions / 4) * OutputDimensions * 4 +
+             i / PaddedInputDimensions * 4 +
+             i % 4;
 #else
-        return i;
+      return i;
 #endif
     }
 
-    // Read network parameters
     bool read_parameters(std::istream& stream) {
-        read_little_endian<BiasType>(stream, biases, OutputDimensions);
-        for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
-            weights[get_weight_index(i)] = read_little_endian<WeightType>(stream);
-
-        return !stream.fail();
+      if (!previousLayer.read_parameters(stream)) return false;
+      for (std::size_t i = 0; i < OutputDimensions; ++i)
+        biases[i] = read_little_endian<BiasType>(stream);
+      for (std::size_t i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
+        weights[map_weight_index(i)] = read_little_endian<WeightType>(stream);
+      return !stream.fail();
     }
 
-    usize get_content_hash() const {
-        usize h = 0;
-        hash_combine(h, get_raw_data_hash(biases));
-        hash_combine(h, get_raw_data_hash(weights));
-        hash_combine(h, get_hash_value(0));
-        return h;
+    bool write_parameters(std::ostream& stream) const {
+      if (!previousLayer.write_parameters(stream)) return false;
+      for (std::size_t i = 0; i < OutputDimensions; ++i)
+        write_little_endian<BiasType>(stream, biases[i]);
+      std::unique_ptr<WeightType[]> unscrambledWeights =
+          std::make_unique<WeightType[]>(OutputDimensions * PaddedInputDimensions);
+      for (std::size_t i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
+        unscrambledWeights[i] = weights[map_weight_index(i)];
+      for (std::size_t i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
+        write_little_endian<WeightType>(stream, unscrambledWeights[i]);
+      return !stream.fail();
     }
 
-    // Forward propagation
-    void propagate(const InputType*                        input,
-                   OutputType*                             output,
-                   [[maybe_unused]] const NNZInfo<InDims>& nnzInfo) const {
+    const PreviousLayer& prev() const { return previousLayer; }
+    const std::int32_t* raw_biases() const { return biases; }
+    const std::int8_t* raw_weights() const { return weights; }
 
-#if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8))
-    #if defined(USE_AVX512)
-        using invec_t  = __m512i;
-        using outvec_t = __m512i;
-        #define vec_add_32 _mm512_add_epi32
-        #define vec_set_32 _mm512_set1_epi32
-        #define vec_add_dpbusd_32 SIMD::m512_add_dpbusd_epi32
-    #elif defined(USE_AVX2)
-        using invec_t  = __m256i;
-        using outvec_t = __m256i;
-        #define vec_add_32 _mm256_add_epi32
-        #define vec_set_32 _mm256_set1_epi32
-        #define vec_add_dpbusd_32 SIMD::m256_add_dpbusd_epi32
-    #elif defined(USE_SSSE3)
-        using invec_t  = __m128i;
-        using outvec_t = __m128i;
-        #define vec_set_32 _mm_set1_epi32
-        #define vec_add_dpbusd_32 SIMD::m128_add_dpbusd_epi32
-    #elif defined(USE_NEON_DOTPROD)
-        using invec_t  = int8x16_t;
-        using outvec_t = int32x4_t;
-        #define vec_set_32(a) vreinterpretq_s8_u32(vdupq_n_u32(a))
-        #define vec_add_dpbusd_32 SIMD::dotprod_m128_add_dpbusd_epi32
-    #elif defined(USE_NEON)
-        using invec_t  = int8x16_t;
-        using outvec_t = int32x4_t;
-        #define vec_set_32(a) vreinterpretq_s8_u32(vdupq_n_u32(a))
-        #define vec_add_dpbusd_32 SIMD::neon_m128_add_dpbusd_epi32
-    #elif defined(USE_LASX)
-        using invec_t  = __m256i;
-        using outvec_t = __m256i;
-        #define vec_add_32 __lasx_xvadd_w
-        #define vec_set_32 __lasx_xvreplgr2vr_w
-        #define vec_add_dpbusd_32 SIMD::lasx_m256_add_dpbusd_epi32
-    #elif defined(USE_LSX)
-        using invec_t  = __m128i;
-        using outvec_t = __m128i;
-        #define vec_add_32 __lsx_vadd_w
-        #define vec_set_32 __lsx_vreplgr2vr_w
-        #define vec_add_dpbusd_32 SIMD::lsx_m128_add_dpbusd_epi32
-    #endif
-    #if defined(USE_LASX)
-        #define vec_load_32(a) __lasx_xvldrepl_w(reinterpret_cast<const void*>(a), 0)
-    #elif defined(USE_LSX)
-        #define vec_load_32(a) __lsx_vldrepl_w(reinterpret_cast<const void*>(a), 0)
-    #else
-        #define vec_load_32(a) vec_set_32(load_as<i32>(a))
-    #endif
-        constexpr IndexType OutputSimdWidth = sizeof(outvec_t) / sizeof(OutputType);
-        constexpr IndexType NumAccums       = OutputDimensions / OutputSimdWidth;
-        // If we're using high-latency dot product instructions, split the accumulators
-        // into separate dependency chains and merge at the end
-        constexpr IndexType NumRegs =
-    #if (defined(USE_VNNI) && defined(USE_AVX512)) || defined(USE_NEON_DOTPROD)
-          // Most NEON impls have late forwarding of the vdotq accumulation,
-          // making the split unnecessary, but Apple silicon does not.
-          3 * NumAccums;
-    #elif defined(USE_AVXVNNI)
-          2 * NumAccums;
-    #else
-          // We don't split on AVX2/SSSE3 because the dependency chain is the
-          // 1-cycle (v)paddd, and the latency of the other instrs is immaterial.
-          NumAccums;
-    #endif
+    const OutputType* propagate(
+        const TransformedFeatureType* transformedFeatures, char* buffer) const {
+      const auto input = previousLayer.propagate(
+          transformedFeatures, buffer + SelfBufferSize);
+      auto* output = reinterpret_cast<OutputType*>(buffer);
 
-        const outvec_t* biasvec = reinterpret_cast<const outvec_t*>(biases);
-        outvec_t        acc[NumRegs];
-        UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
-            acc[k] = biasvec[k];
+#if defined(USE_AVX512)
+      static_assert(InputDimensions % 64 == 0, "");
+      static_assert(OutputDimensions % OutputSimdWidth == 0, "");
 
-    #if defined(USE_AVXVNNI)
-        UNROLLED_FOR (IndexType k = NumAccums; k < NumRegs; ++k)
-            acc[k] = vec_set_32(0);
-    #elif defined(USE_NEON_DOTPROD)
-        UNROLLED_FOR (IndexType k = NumAccums; k < NumRegs; ++k)
-            acc[k] = vdupq_n_s32(0);
-    #endif
+      alignas(CacheLineSize) std::uint16_t nnz[NumInputChunks + 16];
+      std::size_t nnzCount = 0;
+      const auto* inVec = reinterpret_cast<const __m512i*>(input);
+      const __m512i Zero = _mm512_setzero_si512();
+      const __m128i Inc8 = _mm_set1_epi16(8);
+      __m128i base = _mm_setzero_si128();
+      for (IndexType j = 0; j < InputDimensions / 64; ++j) {
+        const unsigned int m16 = static_cast<unsigned int>(_mm512_cmpgt_epi32_mask(_mm512_load_si512(&inVec[j]), Zero));
+        const unsigned int mLo = m16 & 0xFFu;
+        const unsigned int mHi = m16 >> 8;
+        const __m128i offLo = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(DetailSparse::kNnzTable.idx[mLo])));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[nnzCount]), _mm_add_epi16(base, offLo));
+        nnzCount += static_cast<std::size_t>(__builtin_popcount(mLo));
+        base = _mm_add_epi16(base, Inc8);
+        const __m128i offHi = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(DetailSparse::kNnzTable.idx[mHi])));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[nnzCount]), _mm_add_epi16(base, offHi));
+        nnzCount += static_cast<std::size_t>(__builtin_popcount(mHi));
+        base = _mm_add_epi16(base, Inc8);
+      }
+      return propagate_from_nnz(input, output, nnz, nnzCount);
+#elif defined(USE_AVX2)
+      static_assert(InputDimensions % 64 == 0, "");
+      static_assert(OutputDimensions % OutputSimdWidth == 0, "");
 
-        // convince GCC to not do weird pointer arithmetic in the following loops
-        const i8* weights_cp = weights;
+      // 1. 2x-unrolled branchless scan for non-zero 4-byte chunks
+      alignas(CacheLineSize) std::uint16_t nnz[NumInputChunks + 16];
+      std::size_t nnzCount = 0;
 
-    #if defined(USE_AVX512)
-        const auto* start = nnzInfo.nnz;
-        const auto* end   = nnzInfo.nnz + nnzInfo.count;
+      const auto* inputVec = reinterpret_cast<const __m256i*>(input);
+      const __m256i Zero256 = _mm256_setzero_si256();
+      const __m128i Inc8    = _mm_set1_epi16(8);
+      const __m128i Inc16   = _mm_set1_epi16(16);
+      __m128i base0         = _mm_setzero_si128();
 
-        for (IndexType k = NumAccums; k < NumRegs; ++k)
-            acc[k] = vec_zero();
-        #if defined(USE_VNNI)
-        while (start < end - 2)
-        {
-            const isize   i0  = *start++;
-            const isize   i1  = *start++;
-            const isize   i2  = *start++;
-            const invec_t in0 = vec_load_32(input + i0 * sizeof(i32));
-            const invec_t in1 = vec_load_32(input + i1 * sizeof(i32));
-            const invec_t in2 = vec_load_32(input + i2 * sizeof(i32));
-            const auto    col0 =
-              reinterpret_cast<const invec_t*>(&weights_cp[i0 * OutputDimensions * ChunkSize]);
-            const auto col1 =
-              reinterpret_cast<const invec_t*>(&weights_cp[i1 * OutputDimensions * ChunkSize]);
-            const auto col2 =
-              reinterpret_cast<const invec_t*>(&weights_cp[i2 * OutputDimensions * ChunkSize]);
-            UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
-            {
-                vec_add_dpbusd_32(acc[k], in0, col0[k]);
-                vec_add_dpbusd_32(acc[k + NumAccums], in1, col1[k]);
-                vec_add_dpbusd_32(acc[k + 2 * NumAccums], in2, col2[k]);
-            }
-        }
+      for (IndexType i = 0; i < NumInputChunks / 8; i += 2) {
+        const __m256i v0 = _mm256_load_si256(&inputVec[i + 0]);
+        const __m256i v1 = _mm256_load_si256(&inputVec[i + 1]);
+        const unsigned int m0 = static_cast<unsigned int>(
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v0, Zero256))));
+        const unsigned int m1 = static_cast<unsigned int>(
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v1, Zero256))));
 
-        for (IndexType k = 0; k < NumAccums; ++k)
-            acc[k] = vec_add_32(vec_add_32(acc[k], acc[k + NumAccums]), acc[k + 2 * NumAccums]);
-        #endif
+        const __m128i off0 = _mm_cvtepu8_epi16(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(DetailSparse::kNnzTable.idx[m0])));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[nnzCount]), _mm_add_epi16(base0, off0));
+        nnzCount += static_cast<std::size_t>(__builtin_popcount(m0));
 
-        while (start < end)
-        {
-            const isize   i  = *start++;
-            const invec_t in = vec_load_32(input + i * sizeof(i32));
-            const auto    col =
-              reinterpret_cast<const invec_t*>(&weights_cp[i * OutputDimensions * ChunkSize]);
-            UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
-                vec_add_dpbusd_32(acc[k], in, col[k]);
-        }
-    #else
-        static_assert(InputDimensions % 256 == 0);
+        const __m128i base1 = _mm_add_epi16(base0, Inc8);
+        const __m128i off1 = _mm_cvtepu8_epi16(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(DetailSparse::kNnzTable.idx[m1])));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[nnzCount]), _mm_add_epi16(base1, off1));
+        nnzCount += static_cast<std::size_t>(__builtin_popcount(m1));
 
-        for (IndexType k = 0; k < InputDimensions / 256; ++k)
-        {
-            u128  bits = load_as<u64>(nnzInfo.bitset + k * 8);
-            isize base = k * 64;
+        base0 = _mm_add_epi16(base0, Inc16);
+      }
 
-            auto* base_addr    = input + base * sizeof(i32);
-            auto* weights_base = &weights_cp[base * OutputDimensions * ChunkSize];
-
-        #if defined(USE_NEON_DOTPROD) && defined(__GNUC__) && !defined(__clang__)
-            // GCC 15 pessimizes the following code on ARM64 by eliding the intermediate
-            // computation of key pointers (base_addr, weights_base, col, input_addr), leading
-            // to a lot of redundant indexing arithmetic in the while (bits) loop. The
-            // optimization barriers force these pointers to be calculated and used.
-            #if __GNUC__ >= 15
-                #define FIX_GCC15_MISOPTIMIZATION
-            #endif
-        #endif
-
-        #ifdef FIX_GCC15_MISOPTIMIZATION
-            asm("" : "+r"(base_addr), "+r"(weights_base));  // opt barrier
-        #endif
-
-        #if defined(USE_AVXVNNI)
-            while (bits)
-            {
-                const isize   i0   = pop_lsb(bits);
-                const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
-                const auto    col0 = reinterpret_cast<const invec_t*>(
-                  &weights_base[i0 * OutputDimensions * ChunkSize]);
-
-                if (!bits)
-                {
-                    for (IndexType l = 0; l < NumAccums; ++l)
-                        vec_add_dpbusd_32(acc[l], in0, col0[l]);
-                    break;
-                }
-
-                const isize   i1   = pop_lsb(bits);
-                const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
-                const auto    col1 = reinterpret_cast<const invec_t*>(
-                  &weights_base[i1 * OutputDimensions * ChunkSize]);
-
-                UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-                {
-                    vec_add_dpbusd_32(acc[l], in0, col0[l]);
-                    vec_add_dpbusd_32(acc[l + NumAccums], in1, col1[l]);
-                }
-            }
-        #elif defined(USE_NEON_DOTPROD)
-            while (bits)
-            {
-                const isize i0 = pop_lsb(bits);
-                if (!bits)
-                {
-                    const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
-                    const auto    col0 = reinterpret_cast<const invec_t*>(
-                      &weights_base[i0 * OutputDimensions * ChunkSize]);
-                    UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-                        vec_add_dpbusd_32(acc[l], in0, col0[l]);
-                    break;
-                }
-
-                const isize i1 = pop_lsb(bits);
-                if (!bits)
-                {
-                    const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
-                    const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
-                    const auto    col0 = reinterpret_cast<const invec_t*>(
-                      &weights_base[i0 * OutputDimensions * ChunkSize]);
-                    const auto col1 = reinterpret_cast<const invec_t*>(
-                      &weights_base[i1 * OutputDimensions * ChunkSize]);
-                    UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-                    {
-                        vec_add_dpbusd_32(acc[l], in0, col0[l]);
-                        vec_add_dpbusd_32(acc[l + NumAccums], in1, col1[l]);
-                    }
-                    break;
-                }
-
-                const isize   i2   = pop_lsb(bits);
-                const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
-                const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
-                const invec_t in2  = vec_load_32(base_addr + i2 * sizeof(i32));
-                const auto    col0 = reinterpret_cast<const invec_t*>(
-                  &weights_base[i0 * OutputDimensions * ChunkSize]);
-                const auto col1 = reinterpret_cast<const invec_t*>(
-                  &weights_base[i1 * OutputDimensions * ChunkSize]);
-                const auto col2 = reinterpret_cast<const invec_t*>(
-                  &weights_base[i2 * OutputDimensions * ChunkSize]);
-                UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-                {
-                    vec_add_dpbusd_32(acc[l], in0, col0[l]);
-                    vec_add_dpbusd_32(acc[l + NumAccums], in1, col1[l]);
-                    vec_add_dpbusd_32(acc[l + 2 * NumAccums], in2, col2[l]);
-                }
-            }
-        #else
-            while (bits)
-            {
-                isize       i          = pop_lsb(bits);
-                const auto* input_addr = base_addr + i * sizeof(i32);
-                auto        col =
-                  reinterpret_cast<const invec_t*>(&weights_base[i * OutputDimensions * ChunkSize]);
-
-            #ifdef FIX_GCC15_MISOPTIMIZATION
-                asm("" : "+r"(col), "+r"(input_addr));
-                #undef FIX_GCC15_MISOPTIMIZATION
-            #endif
-
-                const invec_t in = vec_load_32(input_addr);
-                UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-                    vec_add_dpbusd_32(acc[l], in, col[l]);
-            }
-        #endif
-        }
-
-        #if defined(USE_AVXVNNI)
-        UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-            acc[l] = vec_add_32(acc[l], acc[l + NumAccums]);
-        #elif defined(USE_NEON_DOTPROD)
-        UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-            acc[l] = vaddq_s32(vaddq_s32(acc[l], acc[l + NumAccums]), acc[l + 2 * NumAccums]);
-        #endif
-    #endif
-        outvec_t* outptr = reinterpret_cast<outvec_t*>(output);
-        UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
-            outptr[k] = acc[k];
-
-    #undef vec_set_32
-    #undef vec_load_32
-    #undef vec_add_dpbusd_32
-    #ifdef vec_add_32
-        #undef vec_add_32
-    #endif
-#elif defined(USE_SSE2) && !defined(__VSX__)
-        // Both input bytes are at most 127, so packing a pair as a signed word
-        // keeps it positive if either input is nonzero.
-        static_assert(InputDimensions % 32 == 0);
-        const __m128i zero = _mm_setzero_si128();
-        __m128i       acc[OutputDimensions / 4];
-        for (IndexType o = 0; o < OutputDimensions / 4; ++o)
-            acc[o] = _mm_load_si128(reinterpret_cast<const __m128i*>(biases) + o);
-
-        for (IndexType base = 0; base < InputDimensions; base += 32)
-        {
-            const auto* x     = reinterpret_cast<const __m128i*>(input + base);
-            const auto  pairs = _mm_packs_epi16(_mm_load_si128(x), _mm_load_si128(x + 1));
-            u128        bits  = u16(~_mm_movemask_epi8(_mm_cmpeq_epi8(pairs, zero)));
-            while (bits)
-            {
-                const IndexType i    = base + 2 * pop_lsb(bits);
-                const u32       pair = load_as<u16>(input + i);
-                const auto      in   = _mm_set1_epi32((pair & 0xff) | ((pair & 0xff00) << 8));
-                const auto* row = reinterpret_cast<const __m128i*>(&weights[i * OutputDimensions]);
-                UNROLLED_FOR (IndexType o = 0; o < OutputDimensions / 8; ++o)
-                {
-                    const auto w     = _mm_load_si128(row + o);
-                    const auto signs = _mm_cmpgt_epi8(zero, w);
-                    acc[2 * o] =
-                      _mm_add_epi32(acc[2 * o], _mm_madd_epi16(in, _mm_unpacklo_epi8(w, signs)));
-                    acc[2 * o + 1] = _mm_add_epi32(acc[2 * o + 1],
-                                                   _mm_madd_epi16(in, _mm_unpackhi_epi8(w, signs)));
-                }
-            }
-        }
-        for (IndexType o = 0; o < OutputDimensions / 4; ++o)
-            _mm_store_si128(reinterpret_cast<__m128i*>(output) + o, acc[o]);
-#elif defined(USE_RVV)
-        // we don't support larger for now
-        static_assert(OutputDimensions <= 128 * 8 / 32);
-
-    #define RVV_SPARSE_PROPAGATE(m1, m2, m4) \
-        do \
-        { \
-            usize          vl  = OutputDimensions; \
-            vint32##m4##_t acc = __riscv_vle32_v_i32##m4(biases, vl); \
-            IndexType      i   = 0; \
-            for (; i + 2 <= nnzInfo.count; i += 2) \
-            { \
-                usize         idx0 = nnzInfo.nnz[i + 0]; \
-                usize         idx1 = nnzInfo.nnz[i + 1]; \
-                uint8_t       in0  = input[idx0]; \
-                uint8_t       in1  = input[idx1]; \
-                vint8##m1##_t w0   = __riscv_vle8_v_i8##m1(&weights[idx0 * OutputDimensions], vl); \
-                vint8##m1##_t w1   = __riscv_vle8_v_i8##m1(&weights[idx1 * OutputDimensions], vl); \
-                /* input is in [0:127], weights is in [-128:127], \
-                 * so it's safe to accumulate into 16-bit twice */ \
-                vint16##m2##_t prod = __riscv_vwmulsu(w0, in0, vl); \
-                prod                = __riscv_vwmaccus(prod, in1, w1, vl); \
-                acc                 = __riscv_vwadd_wv(acc, prod, vl); \
-            } \
-            if (i < nnzInfo.count) \
-            { \
-                usize          idx  = nnzInfo.nnz[i]; \
-                uint8_t        in   = input[idx]; \
-                vint8##m1##_t  w    = __riscv_vle8_v_i8##m1(&weights[idx * OutputDimensions], vl); \
-                vint16##m2##_t prod = __riscv_vwmulsu(w, in, vl); \
-                acc                 = __riscv_vwadd_wv(acc, prod, vl); \
-            } \
-            __riscv_vse32(output, acc, vl); \
-        } while (0)
-
-        // Select LMUL
-        const usize VL1 = __riscv_vsetvlmax_e32m1();
-        if (VL1 >= OutputDimensions)
-            RVV_SPARSE_PROPAGATE(mf4, mf2, m1);
-        else if (VL1 * 2 >= OutputDimensions)
-            RVV_SPARSE_PROPAGATE(mf2, m1, m2);
-        else if (VL1 * 4 >= OutputDimensions)
-            RVV_SPARSE_PROPAGATE(m1, m2, m4);
-        else
-            RVV_SPARSE_PROPAGATE(m2, m4, m8);
-
-    #undef RVV_SPARSE_PROPAGATE
+      return propagate_from_nnz(input, output, nnz, nnzCount);
 #else
-        // Use dense implementation for the other architectures.
-        affine_transform_non_ssse3<InputDimensions, PaddedInputDimensions, OutputDimensions>(
-          output, weights, biases, input);
+      return propagate_fallback(input, output);
 #endif
+    }
+
+#if defined(USE_AVX512) || defined(USE_AVX2)
+    const OutputType* propagate_nnz(
+        const TransformedFeatureType* transformedFeatures, char* buffer,
+        const std::uint16_t* nnz, std::size_t nnzCount) const {
+      const auto input = previousLayer.propagate(
+          transformedFeatures, buffer + SelfBufferSize);
+      auto* output = reinterpret_cast<OutputType*>(buffer);
+      return propagate_from_nnz(input, output, nnz, nnzCount);
     }
 
    private:
-    using BiasType   = OutputType;
-    using WeightType = i8;
+    const OutputType* propagate_from_nnz(
+        const InputType* input, OutputType* output,
+        const std::uint16_t* nnz, std::size_t nnzCount) const {
+      static_assert(InputDimensions % 64 == 0, "");
+      static_assert(OutputDimensions % OutputSimdWidth == 0, "");
+      constexpr IndexType NumOutRegs = OutputDimensions / OutputSimdWidth;
+
+      const auto* input32 = reinterpret_cast<const std::int32_t*>(input);
+#if defined(USE_AVX512)
+      using vec_t = __m512i;
+      auto* outVec = reinterpret_cast<__m512i*>(output);
+      const auto* biasVec = reinterpret_cast<const __m512i*>(biases);
+      __m512i acc0[NumOutRegs];
+      __m512i acc1[NumOutRegs];
+      for (IndexType j = 0; j < NumOutRegs; ++j) {
+        acc0[j] = _mm512_load_si512(&biasVec[j]);
+        acc1[j] = _mm512_setzero_si512();
+      }
+      [[maybe_unused]] const __m512i Ones512 = _mm512_set1_epi16(1);
+      auto add_dpbusd = [&](__m512i& dst, __m512i a, __m512i b) {
+#if defined(USE_VNNI)
+        dst = _mm512_dpbusd_epi32(dst, a, b);
+#else
+        __m512i p = _mm512_maddubs_epi16(a, b);
+        p = _mm512_madd_epi16(p, Ones512);
+        dst = _mm512_add_epi32(dst, p);
+#endif
+      };
+      auto bcast32 = [](std::int32_t v) { return _mm512_set1_epi32(v); };
+      auto load_v  = [](const vec_t* p) { return _mm512_load_si512(p); };
+      auto store_sum = [](vec_t* p, vec_t a, vec_t b) { _mm512_store_si512(p, _mm512_add_epi32(a, b)); };
+#else
+      using vec_t = __m256i;
+      auto* outVec = reinterpret_cast<__m256i*>(output);
+      const auto* biasVec = reinterpret_cast<const __m256i*>(biases);
+      __m256i acc0[NumOutRegs];
+      __m256i acc1[NumOutRegs];
+      for (IndexType j = 0; j < NumOutRegs; ++j) {
+        acc0[j] = _mm256_load_si256(&biasVec[j]);
+        acc1[j] = _mm256_setzero_si256();
+      }
+      [[maybe_unused]] const __m256i Ones256 = _mm256_set1_epi16(1);
+      auto add_dpbusd = [&](__m256i& dst, __m256i a, __m256i b) {
+#if defined(USE_AVXVNNI)
+        dst = _mm256_dpbusd_avx_epi32(dst, a, b);
+#elif defined(USE_VNNI)
+        dst = _mm256_dpbusd_epi32(dst, a, b);
+#else
+        __m256i p = _mm256_maddubs_epi16(a, b);
+        p = _mm256_madd_epi16(p, Ones256);
+        dst = _mm256_add_epi32(dst, p);
+#endif
+      };
+      auto bcast32 = [](std::int32_t v) { return _mm256_set1_epi32(v); };
+      auto load_v  = [](const vec_t* p) { return _mm256_load_si256(p); };
+      auto store_sum = [](vec_t* p, vec_t a, vec_t b) { _mm256_store_si256(p, _mm256_add_epi32(a, b)); };
+#endif
+
+      std::size_t k = 0;
+      for (; k + 3 < nnzCount; k += 4) {
+        const std::uint16_t c0 = nnz[k + 0];
+        const std::uint16_t c1 = nnz[k + 1];
+        const std::uint16_t c2 = nnz[k + 2];
+        const std::uint16_t c3 = nnz[k + 3];
+
+        {
+          const vec_t in0 = bcast32(input32[c0]);
+          const auto* col0 = reinterpret_cast<const vec_t*>(&weights[c0 * OutputDimensions * 4]);
+          for (IndexType j = 0; j < NumOutRegs; ++j)
+            add_dpbusd(acc0[j], in0, load_v(&col0[j]));
+        }
+        {
+          const vec_t in1 = bcast32(input32[c1]);
+          const auto* col1 = reinterpret_cast<const vec_t*>(&weights[c1 * OutputDimensions * 4]);
+          for (IndexType j = 0; j < NumOutRegs; ++j)
+            add_dpbusd(acc1[j], in1, load_v(&col1[j]));
+        }
+        {
+          const vec_t in2 = bcast32(input32[c2]);
+          const auto* col2 = reinterpret_cast<const vec_t*>(&weights[c2 * OutputDimensions * 4]);
+          for (IndexType j = 0; j < NumOutRegs; ++j)
+            add_dpbusd(acc0[j], in2, load_v(&col2[j]));
+        }
+        {
+          const vec_t in3 = bcast32(input32[c3]);
+          const auto* col3 = reinterpret_cast<const vec_t*>(&weights[c3 * OutputDimensions * 4]);
+          for (IndexType j = 0; j < NumOutRegs; ++j)
+            add_dpbusd(acc1[j], in3, load_v(&col3[j]));
+        }
+      }
+      for (; k < nnzCount; ++k) {
+        const std::uint16_t c0 = nnz[k];
+        const vec_t in0 = bcast32(input32[c0]);
+        const auto* col0 = reinterpret_cast<const vec_t*>(&weights[c0 * OutputDimensions * 4]);
+        for (IndexType j = 0; j < NumOutRegs; ++j)
+          add_dpbusd(acc0[j], in0, load_v(&col0[j]));
+      }
+
+      for (IndexType j = 0; j < NumOutRegs; ++j)
+        store_sum(&outVec[j], acc0[j], acc1[j]);
+
+      return output;
+    }
+#else
+   private:
+    const OutputType* propagate_fallback(const InputType* input, OutputType* output) const {
+#if defined(USE_SSSE3)
+      static_assert(OutputDimensions % 4 == 0, "");
+      constexpr IndexType NumOutVecs128 = OutputDimensions / 4;
+      const auto* input32 = reinterpret_cast<const std::int32_t*>(input);
+      auto* outVec = reinterpret_cast<__m128i*>(output);
+      const auto* biasVec = reinterpret_cast<const __m128i*>(biases);
+      const __m128i Ones128 = _mm_set1_epi16(1);
+
+      __m128i acc[NumOutVecs128];
+      for (IndexType j = 0; j < NumOutVecs128; ++j)
+        acc[j] = _mm_load_si128(&biasVec[j]);
+
+      for (IndexType c = 0; c < InputDimensions / 4; ++c) {
+        const std::int32_t v = input32[c];
+        if (!v) continue;
+        const __m128i in0 = _mm_set1_epi32(v);
+        const auto* col0 = reinterpret_cast<const __m128i*>(&weights[c * OutputDimensions * 4]);
+        for (IndexType j = 0; j < NumOutVecs128; ++j) {
+          __m128i p = _mm_maddubs_epi16(in0, _mm_load_si128(&col0[j]));
+          p = _mm_madd_epi16(p, Ones128);
+          acc[j] = _mm_add_epi32(acc[j], p);
+        }
+      }
+
+      for (IndexType j = 0; j < NumOutVecs128; ++j)
+        _mm_store_si128(&outVec[j], acc[j]);
+
+      return output;
+
+#else
+      for (IndexType i = 0; i < OutputDimensions; ++i)
+        output[i] = biases[i];
+
+      for (IndexType j = 0; j < InputDimensions; ++j) {
+        const InputType inVal = input[j];
+        if (!inVal) continue;
+        for (IndexType i = 0; i < OutputDimensions; ++i)
+          output[i] += weights[i * PaddedInputDimensions + j] * inVal;
+      }
+      return output;
+#endif
+    }
+#endif
+
+   private:
+    using BiasType = OutputType;
+    using WeightType = std::int8_t;
+
+    PreviousLayer previousLayer;
 
     alignas(CacheLineSize) BiasType biases[OutputDimensions];
     alignas(CacheLineSize) WeightType weights[OutputDimensions * PaddedInputDimensions];
-};
+  };
 
 }  // namespace Stockfish::Eval::NNUE::Layers
 
-#endif  // #ifndef NNUE_LAYERS_AFFINE_TRANSFORM_SPARSE_INPUT_H_INCLUDED
+#endif // NNUE_LAYERS_AFFINE_TRANSFORM_SPARSE_INPUT_H_INCLUDED

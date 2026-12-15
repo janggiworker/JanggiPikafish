@@ -264,10 +264,14 @@ ExtMove* MovePicker::generate_and_score() {
     {
         threatByLesser[PAWN]    = 0;
         threatByLesser[ADVISOR] = threatByLesser[BISHOP] = pos.threats_by(PAWN);
-        threatByLesser[KNIGHT]                           = threatByLesser[CANNON] =
+        threatByLesser[KNIGHT] =
           pos.threats_by(ADVISOR) | pos.threats_by(BISHOP) | threatByLesser[ADVISOR];
-        threatByLesser[ROOK] = pos.threats_by(KNIGHT) | pos.xattacks_by(CANNON, ~us, pos.pieces())
-                             | threatByLesser[KNIGHT];
+        threatByLesser[CANNON] = pos.threats_by(KNIGHT) | threatByLesser[KNIGHT];
+        const Bitboard cannonThreats =
+          (pos.pieces(~us, CANNON) & Attacks::attacks_bb(ROOK, pos.king_square(us)))
+            ? pos.xattacks_by(CANNON, ~us, pos.pieces())
+            : pos.threats_by(CANNON);
+        threatByLesser[ROOK] = cannonThreats | threatByLesser[CANNON];
         threatByLesser[KING] = 0;
     }
 
@@ -324,11 +328,12 @@ ExtMove* MovePicker::generate_and_score() {
                 value += 8 * (*lph)[m.raw()] / (1 + ply);
 
 
-            // bonus for checks
-            if (((pt == CANNON
-                    ? pos.check_squares(pt) & ~Attacks::line_bb(from, pos.king_square(~us))
-                    : pos.check_squares(pt))
-                 & to)
+            // bonus for checks (never for pass move)
+            if (!m.is_pass()
+                && ((pt == CANNON
+                       ? pos.check_squares(pt) & ~Attacks::line_bb(from, pos.king_square(~us))
+                       : pos.check_squares(pt))
+                    & to)
                 && pos.see_ge(m, -75))
                 value += 16384;
 

@@ -16,360 +16,254 @@
   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// A class that converts the input features of the NNUE evaluation function
+// Janggi Dual-Net FeatureTransformer (supports v20 SCReLU QA=255 AND v19 CReLU QA=127).
+// Inline fixed-size arrays keep Network 100% trivially copyable for NUMA replication.
 
 #ifndef NNUE_FEATURE_TRANSFORMER_H_INCLUDED
 #define NNUE_FEATURE_TRANSFORMER_H_INCLUDED
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
-#include <iterator>
 
 #include "../position.h"
 #include "../types.h"
 #include "nnue_accumulator.h"
 #include "nnue_architecture.h"
 #include "nnue_common.h"
-#include "simd.h"
 
 namespace Stockfish::Eval::NNUE {
 
-// Divide a byte region of size TotalSize to chunks of size
-// BlockSize, and permute the blocks by a given order
-template<usize BlockSize, const auto& Order, typename T, usize N>
-void permute(std::array<T, N>& data) {
-    constexpr usize OrderSize = Order.size();
-    constexpr usize TotalSize = N * sizeof(T);
-
-    static_assert(TotalSize % (BlockSize * OrderSize) == 0,
-                  "ChunkSize * OrderSize must perfectly divide TotalSize");
-
-    constexpr usize ProcessChunkSize = BlockSize * OrderSize;
-
-    std::array<std::byte, ProcessChunkSize> buffer{};
-
-    std::byte* const bytes = reinterpret_cast<std::byte*>(data.data());
-
-    for (usize i = 0; i < TotalSize; i += ProcessChunkSize)
-    {
-        std::byte* const values = &bytes[i];
-
-        for (usize j = 0; j < OrderSize; j++)
-        {
-            auto* const buffer_chunk = &buffer[j * BlockSize];
-            auto* const value_chunk  = &values[Order[j] * BlockSize];
-
-            std::copy(value_chunk, value_chunk + BlockSize, buffer_chunk);
-        }
-
-        std::copy(std::begin(buffer), std::end(buffer), values);
-    }
-}
-
-// Input feature converter
 class FeatureTransformer {
-    // Number of output dimensions for one side
-    static constexpr IndexType HalfDimensions = L1;
-
    public:
-    // Output type
     using OutputType = TransformedFeatureType;
 
-    // Number of input/output dimensions
-    static constexpr IndexType ThreatInputDimensions = ThreatFeatureSet::Dimensions;
-    static constexpr IndexType PsqDimensions         = PSQFeatureSet::Dimensions;
-    static constexpr IndexType InputDimensions       = PsqDimensions + ThreatInputDimensions;
-    static constexpr IndexType OutputDimensions      = HalfDimensions;
-    static constexpr IndexType ThreatWeightSize      = ThreatInputDimensions * HalfDimensions;
+    static constexpr IndexType HalfDimensions   = TransformedFeatureDimensions;  // 512
+    static constexpr IndexType InputDimensions  = FeatureSet::Dimensions;        // 10530
+    static constexpr IndexType OutputDimensions = HalfDimensions * 2;            // 1024
+    static constexpr usize     BufferSize       = OutputDimensions * sizeof(OutputType);
 
-    using BiasesArray       = std::array<BiasType, HalfDimensions>;
-    using WeightArray       = std::array<WeightType, HalfDimensions * PsqDimensions>;
-    using ThreatWeightArray = std::array<ThreatWeightType, ThreatWeightSize>;
-
-    // Size of forward propagation buffer
-    static constexpr usize BufferSize = OutputDimensions * sizeof(OutputType);
-
-    // Store the order by which 128-bit blocks of a 1024-bit data must
-    // be permuted so that calling packus on adjacent vectors of 16-bit
-    // integers loaded from the data results in the pre-permutation order
-    static constexpr auto PackusEpi16Order = []() -> std::array<usize, 8> {
-#if defined(USE_AVX512)
-        // _mm512_packus_epi16 after permutation:
-        // |   0   |   2   |   4   |   6   | // Vector 0
-        // |   1   |   3   |   5   |   7   | // Vector 1
-        // | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | // Packed Result
-        return {0, 2, 4, 6, 1, 3, 5, 7};
-#elif defined(USE_AVX2) || defined(USE_LASX)
-        // _mm256_packus_epi16 after permutation:
-        // |   0   |   2   |  |   4   |   6   | // Vector 0, 2
-        // |   1   |   3   |  |   5   |   7   | // Vector 1, 3
-        // | 0 | 1 | 2 | 3 |  | 4 | 5 | 6 | 7 | // Packed Result
-        return {0, 2, 1, 3, 4, 6, 5, 7};
-#else
-        return {0, 1, 2, 3, 4, 5, 6, 7};
-#endif
-    }();
-
-    static constexpr u32 combine_hash(std::initializer_list<u32> hashes) {
-        u32 hash = 0;
-        for (const auto component_hash : hashes)
-        {
-            hash = (hash << 1) | (hash >> 31);
-            hash ^= component_hash;
-        }
-        return hash;
-    }
-
-    // Hash value embedded in the evaluation file
+    // Hash value for v20 SCReLU (QA=255)
     static constexpr u32 get_hash_value() {
-        return combine_hash({ThreatFeatureSet::HashValue, PSQFeatureSet::HashValue})
-             ^ (OutputDimensions * 2);
+        return FeatureSet::HashValue ^ OutputDimensions ^ ScreluHashSalt;
     }
 
-    void permute_weights() {
-        permute<16, PackusEpi16Order>(biases);
+    // Hash value for legacy v19 CReLU (QA=127)
+    static constexpr u32 get_hash_value_v19() { return FeatureSet::HashValue ^ OutputDimensions; }
 
-        // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
-        // step, so we don't need to permute the weights at all
-#if !defined(USE_PAIRED_WIDENING_ADD)
-        permute<8, PackusEpi16Order>(weights);
-        permute<8, PackusEpi16Order>(threatWeights);
-#endif
-    }
-
-    // Read network parameters
     bool read_parameters(std::istream& stream) {
-        read_little_endian(stream, biases.data(), HalfDimensions);
-
-        read_little_endian(stream, threatWeights.data(), ThreatWeightSize);
-
-        read_little_endian(stream, weights.data(), weights.size());
-
-        permute_weights();
-
+        read_little_endian<BiasType>(stream, biases, HalfDimensions);
+        read_little_endian<WeightType>(stream, weights, HalfDimensions * InputDimensions);
+        read_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets * InputDimensions);
         return !stream.fail();
     }
 
     usize get_content_hash() const {
         usize h = 0;
-
-        hash_combine(h, get_raw_data_hash(biases));
-        hash_combine(h, get_raw_data_hash(weights));
-
-        hash_combine(h, get_raw_data_hash(threatWeights));
-
-        hash_combine(h, get_hash_value());
-
+        hash_combine(h, get_raw_data_hash(biases, HalfDimensions));
+        hash_combine(h, get_raw_data_hash(weights, HalfDimensions * InputDimensions));
+        hash_combine(h, get_raw_data_hash(psqtWeights, PSQTBuckets * InputDimensions));
         return h;
     }
 
-    const WeightType* psq_weights(int block) const {
-        return &weights[usize(PSQFeatureSet::block_offset(block)) * HalfDimensions];
-    }
-
-    // Convert input features
-    void transform(const Position&                             pos,
-                   AccumulatorStack&                           accumulatorStack,
-                   AccumulatorCaches&                          cache,
-                   OutputType*                                 output,
-                   [[maybe_unused]] NNZInfo<OutputDimensions>& nnzInfo) const {
+    // Standard transform (IsScrelu=true: v20 QA=255 SCReLU; IsScrelu=false: v19 QA=127 CReLU)
+    // Zero-permute AVX2 output matches PrePermuteAvx2=true in AffineTransformSparseInput!
+    template<bool IsScrelu = true>
+    i32 transform(const Position&    pos,
+                  AccumulatorStack&  accumulatorStack,
+                  AccumulatorCaches& cache,
+                  OutputType*        output,
+                  int                bucket) const {
         accumulatorStack.evaluate(pos, *this, cache);
-        const auto& accumulatorState = accumulatorStack.latest();
+        const auto& accState = accumulatorStack.latest();
 
-        const Color perspectives[2] = {pos.side_to_move(), ~pos.side_to_move()};
-        const auto& accumulation    = accumulatorState.accumulation;
+        const Color perspectives[2]  = {pos.side_to_move(), ~pos.side_to_move()};
+        const auto& accumulation     = accState.accumulation;
+        const auto& psqtAccumulation = accState.psqtAccumulation;
+
+        const i32 psqt = (psqtAccumulation[perspectives[0]][bucket]
+                          - psqtAccumulation[perspectives[1]][bucket])
+                       / 2;
+
+#if defined(USE_AVX512)
+        constexpr IndexType NumChunks = HalfDimensions / 64;
+        const __m512i       Control   = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+        const __m512i       Zero      = _mm512_setzero_si512();
+        [[maybe_unused]] const __m512i One = _mm512_set1_epi16(InputQA);
 
         for (IndexType p = 0; p < 2; ++p)
-            transform_perspective(accumulation[perspectives[p]], output, p, nnzInfo);
-    }
-
-   private:
-    static void transform_perspective(const std::array<i16, HalfDimensions>&      accumulation,
-                                      OutputType*                                 output,
-                                      IndexType                                   perspective,
-                                      [[maybe_unused]] NNZInfo<OutputDimensions>& nnzInfo) {
-
-        using namespace SIMD;
-        const IndexType offset = (HalfDimensions / 2) * perspective;
-
-#if defined(VECTOR)
-
-        [[maybe_unused]] auto cursor = nnzInfo.make_cursor(perspective);
-
-        constexpr IndexType OutputChunkSize = MaxChunkSize;
-        static_assert((HalfDimensions / 2) % OutputChunkSize == 0);
-        constexpr IndexType NumOutputChunks = HalfDimensions / 2 / OutputChunkSize;
-
-        [[maybe_unused]] const vec_t   Zero  = vec_zero();
-        [[maybe_unused]] const vec_t   FtMax = vec_set_16(FtMaxVal);
-        [[maybe_unused]] constexpr int shift = 7;
-
-        const vec_t* in0 = reinterpret_cast<const vec_t*>(&accumulation[0]);
-        const vec_t* in1 = reinterpret_cast<const vec_t*>(&accumulation[HalfDimensions / 2]);
-        vec_t*       out = reinterpret_cast<vec_t*>(output + offset);
-
-        // Per the NNUE architecture, here we want to multiply pairs of
-        // clipped elements and divide the product by 512. To do this,
-        // we can naively perform min/max operation to clip each of the
-        // four int16 vectors, mullo pairs together, then pack them into
-        // one int8 vector. However, there exists a faster way.
-
-        // The idea here is to use the implicit clipping from packus to
-        // save us two vec_max_16 instructions. This clipping works due
-        // to the fact that any int16 integer below zero will be zeroed
-        // on packus.
-
-        // Consider the case where the second element is negative.
-        // If we do standard clipping, that element will be zero, which
-        // means our pairwise product is zero. If we perform packus and
-        // remove the lower-side clip for the second element, then our
-        // product before packus will be negative, and is zeroed on pack.
-        // The two operations produce equivalent results, but the second
-        // one (using packus) saves one max operation per pair.
-
-        // But here we run into a problem: mullo does not preserve the
-        // sign of the multiplication. We can get around this by doing
-        // mulhi, which keeps the sign. But that requires an additional
-        // tweak.
-
-        // mulhi cuts off the last 16 bits of the resulting product,
-        // which is the same as performing a rightward shift of 16 bits.
-        // We can use this to our advantage. Recall that we want to
-        // divide the final product by 512, which is equivalent to a
-        // 9-bit right shift. Intuitively, if we shift the clipped
-        // value left by 7, and perform mulhi, which shifts the product
-        // right by 16 bits, then we will net a right shift of 9 bits.
-
-        for (IndexType j = 0; j < NumOutputChunks; j += 2)
         {
-            vec_t packed[2];
-            UNROLLED_FOR (IndexType k = 0; k < 2; ++k)
+            const auto* in  = reinterpret_cast<const __m512i*>(accumulation[perspectives[p]].data());
+            auto*       out = reinterpret_cast<__m512i*>(&output[HalfDimensions * p]);
+            for (IndexType j = 0; j < NumChunks; ++j)
             {
-                const IndexType i = (j + k) * 2;
-
-                vec_t acc0a = in0[i + 0];
-                vec_t acc0b = in0[i + 1];
-                vec_t acc1a = in1[i + 0];
-                vec_t acc1b = in1[i + 1];
-
-                static_assert(FtMaxVal == 255);
-
-    #if defined(USE_NEON)
-                uint16x8_t mul0 = vmull_u8(vqmovun_s16(acc0a), vqmovun_s16(acc1a));
-                uint16x8_t mul1 = vmull_u8(vqmovun_s16(acc0b), vqmovun_s16(acc1b));
-
-                uint8x16x2_t uzp = vuzpq_u8(vreinterpretq_u8_u16(mul0), vreinterpretq_u8_u16(mul1));
-                uint8x16_t   pab = vshrq_n_u8(uzp.val[1], 1);
-                vec_t        result = reinterpret_cast<vec_t>(pab);
-    #elif defined(USE_LSX) || defined(USE_LASX)
-                vec_t pa = vec_packus_16(acc0a, acc0b);
-                vec_t pb = vec_packus_16(acc1a, acc1b);
-
-                vec_t hi     = vec_mulhi_8(pa, pb);
-                vec_t result = vec_srli_8(hi, 1);
-    #elif defined(__wasm__)
-                // _mm_mulhi_epi16 is lowered to 32-bit multiplies, so we take
-                // a similar approach as the NEON path.
-                vec_t mul0 = vec_packus_16(acc0a, acc0b);
-                vec_t mul1 = vec_packus_16(acc1a, acc1b);
-
-                vec_t low = wasm_u16x8_extmul_low_u8x16(mul0, mul1);
-                vec_t hi  = wasm_u16x8_extmul_high_u8x16(mul0, mul1);
-
-                // equivalent to vuzp2_u8
-                vec_t merged = wasm_i8x16_shuffle(low, hi, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21,
-                                                  23, 25, 27, 29, 31);
-                vec_t result = wasm_u8x16_shr(merged, 1);
-    #else
-                vec_t sum0a = vec_slli_16(vec_max_16(vec_min_16(acc0a, FtMax), Zero), shift);
-                vec_t sum0b = vec_slli_16(vec_max_16(vec_min_16(acc0b, FtMax), Zero), shift);
-                vec_t sum1a = vec_min_16(acc1a, FtMax);
-                vec_t sum1b = vec_min_16(acc1b, FtMax);
-
-                vec_t pa = vec_mulhi_16(sum0a, sum1a);
-                vec_t pb = vec_mulhi_16(sum0b, sum1b);
-
-                vec_t result = vec_packus_16(pa, pb);
-    #endif
-
-                packed[k] = out[j + k] = result;
+                __m512i sum0 = _mm512_load_si512(&in[j * 2 + 0]);
+                __m512i sum1 = _mm512_load_si512(&in[j * 2 + 1]);
+                if constexpr (IsScrelu)
+                {
+                    sum0 = _mm512_min_epi16(_mm512_max_epi16(sum0, Zero), One);
+                    sum1 = _mm512_min_epi16(_mm512_max_epi16(sum1, Zero), One);
+                    sum0 = _mm512_srli_epi16(_mm512_mullo_epi16(sum0, sum0), 9);
+                    sum1 = _mm512_srli_epi16(_mm512_mullo_epi16(sum1, sum1), 9);
+                    _mm512_store_si512(
+                      &out[j], _mm512_permutexvar_epi64(Control, _mm512_packus_epi16(sum0, sum1)));
+                }
+                else
+                {
+                    _mm512_store_si512(
+                      &out[j], _mm512_permutexvar_epi64(
+                                 Control, _mm512_max_epi8(_mm512_packs_epi16(sum0, sum1), Zero)));
+                }
             }
-
-            cursor.record2(packed[0], packed[1]);
         }
+#elif defined(USE_AVX2)
+        constexpr IndexType            NumChunks = HalfDimensions / 32;
+        const __m256i                  Zero      = _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i One       = _mm256_set1_epi16(InputQA);
 
-#elif defined(USE_RVV)
-
-        usize       j  = 0;
-        usize       VL = __riscv_vsetvlmax_e8m1();
-        vuint8m1_t  vid8;
-        vuint16m2_t vid16;
-        if (VL <= 256)
-            vid8 = __riscv_vid_v_u8m1(VL);
-        else
-            vid16 = __riscv_vid_v_u16m2(VL);
-
-        for (usize vl; j < HalfDimensions / 2; j += vl)
+        for (IndexType p = 0; p < 2; ++p)
         {
-            vl = __riscv_vsetvl_e16m2(HalfDimensions / 2 - j);
-
-            vint16m2_t acc0 = __riscv_vle16_v_i16m2(&accumulation[j], vl);
-            vint16m2_t acc1 = __riscv_vle16_v_i16m2(&accumulation[j + HalfDimensions / 2], vl);
-
-            acc0 = __riscv_vmax(acc0, 0, vl);
-            acc1 = __riscv_vmax(acc1, 0, vl);
-
-            vuint8m1_t pa = __riscv_vnclipu(__riscv_vreinterpret_u16m2(acc0), 0, 0, vl);
-            vuint8m1_t pb = __riscv_vnclipu(__riscv_vreinterpret_u16m2(acc1), 0, 0, vl);
-
-            vuint8m1_t hi     = __riscv_vmulhu(pa, pb, vl);
-            vuint8m1_t result = __riscv_vsrl(hi, 1, vl);
-
-            __riscv_vse8(&output[offset + j], result, vl);
-
-            vbool8_t    m   = __riscv_vmsne(result, 0, vl);
-            usize       cnt = __riscv_vcpop(m, vl);
-            vuint16m2_t vidx;
-            if (VL <= 256)
-                vidx = __riscv_vzext_vf2(__riscv_vcompress(vid8, m, vl), cnt);
-            else
-                vidx = __riscv_vcompress(vid16, m, vl);
-            __riscv_vse16(&nnzInfo.nnz[nnzInfo.count], __riscv_vadd(vidx, offset + j, cnt), cnt);
-            nnzInfo.count += cnt;
+            const auto* in  = reinterpret_cast<const __m256i*>(accumulation[perspectives[p]].data());
+            auto*       out = reinterpret_cast<__m256i*>(&output[HalfDimensions * p]);
+            for (IndexType j = 0; j < NumChunks; ++j)
+            {
+                __m256i sum0 = _mm256_load_si256(&in[j * 2 + 0]);
+                __m256i sum1 = _mm256_load_si256(&in[j * 2 + 1]);
+                if constexpr (IsScrelu)
+                {
+                    sum0 = _mm256_min_epi16(_mm256_max_epi16(sum0, Zero), One);
+                    sum1 = _mm256_min_epi16(_mm256_max_epi16(sum1, Zero), One);
+                    sum0 = _mm256_srli_epi16(_mm256_mullo_epi16(sum0, sum0), 9);
+                    sum1 = _mm256_srli_epi16(_mm256_mullo_epi16(sum1, sum1), 9);
+                    _mm256_store_si256(&out[j], _mm256_packus_epi16(sum0, sum1));
+                }
+                else
+                {
+                    _mm256_store_si256(&out[j],
+                                       _mm256_max_epi8(_mm256_packs_epi16(sum0, sum1), Zero));
+                }
+            }
         }
-
 #else
-
-        for (IndexType j = 0; j < HalfDimensions / 2; ++j)
+        for (IndexType p = 0; p < 2; ++p)
         {
-            BiasType sum0 = accumulation[j];
-            BiasType sum1 = accumulation[j + HalfDimensions / 2];
-
-            sum0 = std::clamp<BiasType>(sum0, 0, FtMaxVal);
-            sum1 = std::clamp<BiasType>(sum1, 0, FtMaxVal);
-
-            output[offset + j] = static_cast<OutputType>(unsigned(sum0 * sum1) / 512);
+            const IndexType offset = HalfDimensions * p;
+            for (IndexType j = 0; j < HalfDimensions; ++j)
+            {
+                if constexpr (IsScrelu)
+                {
+                    const int clamped =
+                      std::max<int>(0, std::min<int>(InputQA, accumulation[perspectives[p]][j]));
+                    output[offset + j] = static_cast<OutputType>((clamped * clamped) >> 9);
+                }
+                else
+                {
+                    const int sum = accumulation[perspectives[p]][j];
+                    output[offset + j] = static_cast<OutputType>(std::max<int>(0, std::min<int>(127, sum)));
+                }
+            }
         }
-
 #endif
+        return psqt;
     }
 
-   public:
-    alignas(CacheLineSize) BiasesArray biases;
-    alignas(CacheLineSize) WeightArray weights;
-    alignas(CacheLineSize) ThreatWeightArray threatWeights;
+#if defined(USE_AVX2)
+    // 2x-unrolled fused SCReLU/CReLU transform + branchless NNZ 4-byte chunk extraction
+    template<bool IsScrelu = true>
+    i32 transform_with_nnz(const Position&    pos,
+                           AccumulatorStack&  accumulatorStack,
+                           AccumulatorCaches& cache,
+                           OutputType* __restrict__ output,
+                           int bucket,
+                           u16* __restrict__ nnz,
+                           usize& nnzCount) const {
+        accumulatorStack.evaluate(pos, *this, cache);
+        const auto& accState = accumulatorStack.latest();
+
+        const Color perspectives[2]  = {pos.side_to_move(), ~pos.side_to_move()};
+        const auto& accumulation     = accState.accumulation;
+        const auto& psqtAccumulation = accState.psqtAccumulation;
+
+        const i32 psqt = (psqtAccumulation[perspectives[0]][bucket]
+                          - psqtAccumulation[perspectives[1]][bucket])
+                       / 2;
+
+        constexpr IndexType            NumChunks = HalfDimensions / 32;  // 16
+        const __m256i                  Zero      = _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i One       = _mm256_set1_epi16(InputQA);
+        const __m128i                  Inc8      = _mm_set1_epi16(8);
+        const __m128i                  Inc16     = _mm_set1_epi16(16);
+        __m128i                        base0     = _mm_setzero_si128();
+        usize                          count     = 0;
+
+        for (IndexType p = 0; p < 2; ++p)
+        {
+            const auto* __restrict__ accVec =
+              reinterpret_cast<const __m256i*>(accumulation[perspectives[p]].data());
+            auto* __restrict__ out = reinterpret_cast<__m256i*>(&output[HalfDimensions * p]);
+
+            for (IndexType j = 0; j < NumChunks; j += 2)
+            {
+                __m256i s00 = _mm256_load_si256(&accVec[j * 2 + 0]);
+                __m256i s01 = _mm256_load_si256(&accVec[j * 2 + 1]);
+                __m256i s10 = _mm256_load_si256(&accVec[j * 2 + 2]);
+                __m256i s11 = _mm256_load_si256(&accVec[j * 2 + 3]);
+                __m256i packed0, packed1;
+
+                if constexpr (IsScrelu)
+                {
+                    s00     = _mm256_min_epi16(_mm256_max_epi16(s00, Zero), One);
+                    s01     = _mm256_min_epi16(_mm256_max_epi16(s01, Zero), One);
+                    s10     = _mm256_min_epi16(_mm256_max_epi16(s10, Zero), One);
+                    s11     = _mm256_min_epi16(_mm256_max_epi16(s11, Zero), One);
+                    s00     = _mm256_srli_epi16(_mm256_mullo_epi16(s00, s00), 9);
+                    s01     = _mm256_srli_epi16(_mm256_mullo_epi16(s01, s01), 9);
+                    s10     = _mm256_srli_epi16(_mm256_mullo_epi16(s10, s10), 9);
+                    s11     = _mm256_srli_epi16(_mm256_mullo_epi16(s11, s11), 9);
+                    packed0 = _mm256_packus_epi16(s00, s01);
+                    packed1 = _mm256_packus_epi16(s10, s11);
+                }
+                else
+                {
+                    packed0 = _mm256_max_epi8(_mm256_packs_epi16(s00, s01), Zero);
+                    packed1 = _mm256_max_epi8(_mm256_packs_epi16(s10, s11), Zero);
+                }
+
+                _mm256_store_si256(&out[j + 0], packed0);
+                _mm256_store_si256(&out[j + 1], packed1);
+
+                const unsigned m0 = static_cast<unsigned>(
+                  _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(packed0, Zero))));
+                const unsigned m1 = static_cast<unsigned>(
+                  _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(packed1, Zero))));
+
+                const __m128i off0 = _mm_cvtepu8_epi16(
+                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(Layers::DetailSparse::kNnzTable.idx[m0])));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[count]), _mm_add_epi16(base0, off0));
+                count += static_cast<usize>(__builtin_popcount(m0));
+
+                const __m128i base1 = _mm_add_epi16(base0, Inc8);
+                const __m128i off1  = _mm_cvtepu8_epi16(
+                  _mm_loadl_epi64(reinterpret_cast<const __m128i*>(Layers::DetailSparse::kNnzTable.idx[m1])));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[count]), _mm_add_epi16(base1, off1));
+                count += static_cast<usize>(__builtin_popcount(m1));
+
+                base0 = _mm_add_epi16(base0, Inc16);
+            }
+        }
+
+        nnzCount = count;
+        return psqt;
+    }
+#endif
+
+    alignas(CacheLineSize) BiasType biases[HalfDimensions];
+    alignas(CacheLineSize) WeightType weights[HalfDimensions * InputDimensions];
+    alignas(CacheLineSize) PSQTWeightType psqtWeights[PSQTBuckets * InputDimensions];
 };
 
 }  // namespace Stockfish::Eval::NNUE
-
-template<>
-struct std::hash<Stockfish::Eval::NNUE::FeatureTransformer> {
-    Stockfish::usize
-    operator()(const Stockfish::Eval::NNUE::FeatureTransformer& ft) const noexcept {
-        return ft.get_content_hash();
-    }
-};
 
 #endif  // #ifndef NNUE_FEATURE_TRANSFORMER_H_INCLUDED

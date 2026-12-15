@@ -60,6 +60,51 @@ constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
 constexpr int SEARCHEDLIST_CAPACITY = 32;
 using SearchedList                  = ValueList<Move, SEARCHEDLIST_CAPACITY>;
 
+// Skill structure for UCI_LimitStrength / UCI_Elo / Skill Level (exact Stockfish/Fairy-Stockfish formula)
+struct Skill {
+    Skill(int skill_level, int uci_elo, bool limit_strength) {
+        if (limit_strength)
+        {
+            // Map UCI_Elo [500, 2850] smoothly to skill level [-20, 19.9]
+            double floatLevel =
+              std::clamp(40.0 * (uci_elo - 500) / (2850.0 - 500.0) - 20.0, -20.0, 19.9);
+            static PRNG rng(now());
+            int         base = int(std::floor(floatLevel));
+            level = base + ((floatLevel - base) * 1024.0 > double(rng.rand<unsigned>() % 1024) ? 1 : 0);
+        }
+        else
+            level = skill_level;
+    }
+
+    bool enabled() const { return level < 20; }
+    bool time_to_pick(Depth depth) const { return depth == 1 + std::max(level, 0); }
+
+    Move pick_best(const RootMoves& rootMoves, usize multiPV) {
+        static PRNG rng(now());
+        Value       topScore = rootMoves[0].score;
+        int         delta    = std::min(topScore - rootMoves[multiPV - 1].score, Value(126));
+        int         weakness = 120 - 2 * level;
+        int         maxScore = -VALUE_INFINITE;
+
+        for (usize i = 0; i < multiPV; ++i)
+        {
+            int push = (weakness * int(topScore - rootMoves[i].score)
+                        + delta * int(rng.rand<unsigned>() % unsigned(weakness)))
+                     / 128;
+
+            if (rootMoves[i].score + push >= maxScore)
+            {
+                maxScore = rootMoves[i].score + push;
+                best     = rootMoves[i].pv[0];
+            }
+        }
+        return best;
+    }
+
+    int  level = 20;
+    Move best  = Move::none();
+};
+
 // Reductions lookup table indexed by depth or move number.
 const std::array<int, MAX_PLY + 10> reductions = [] {
     std::array<int, MAX_PLY + 10> table{};
@@ -178,7 +223,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
 
 void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
-    (void) network[numaAccessToken];
+    (void) (network[numaAccessToken]);
 }
 
 void Search::Worker::start_searching() {
@@ -234,7 +279,8 @@ void Search::Worker::start_searching() {
 
     Worker* bestThread = this;
 
-    if (!limits.depth)
+    const bool skillEnabled = int(options["Skill Level"]) < 20 || bool(options["UCI_LimitStrength"]);
+    if (!limits.depth && !skillEnabled)
         bestThread = threads.get_best_thread()->worker.get();
 
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
@@ -301,6 +347,12 @@ bool Search::Worker::iterative_deepening() {
     }
 
     usize multiPV = usize(options["MultiPV"]);
+    Skill skill{int(options["Skill Level"]), int(options["UCI_Elo"]),
+                bool(options["UCI_LimitStrength"])};
+
+    // When playing with strength handicap enable MultiPV search behind the scenes
+    if (skill.enabled())
+        multiPV = std::max(multiPV, usize(4));
 
     multiPV = std::min(multiPV, rootMoves.size());
 
@@ -507,7 +559,11 @@ bool Search::Worker::iterative_deepening() {
         // remaining root-moves. Thus here we roll back to the score from the
         // previous iteration. We do the same if a search has failed to recover
         // a mate score that was found in a previous iteration.
-        if (abortedLossSearch || (rootMoves[0].score != -VALUE_INFINITE && forgottenMate))
+        const bool abortedSoftNodeSearch =
+          limits.softNodes && threads.stop && !lastBestMovePV.empty();
+
+        if (abortedLossSearch || abortedSoftNodeSearch
+            || (rootMoves[0].score != -VALUE_INFINITE && forgottenMate))
         {
             // Bring the last best move to the front for best thread selection
             if (!lastBestMovePV.empty())
@@ -531,8 +587,16 @@ bool Search::Worker::iterative_deepening() {
             && VALUE_MATE - std::abs(rootMoves[0].score) <= 2 * limits.mate)
             threads.stop = true;
 
+        // Soft node limit: stop cleanly ONLY after a fully completed depth iteration
+        if (limits.softNodes && !threads.stop && threads.nodes_searched() >= limits.softNodes)
+            threads.stop = true;
+
         if (!mainThread)
             continue;
+
+        // If the skill level is enabled and time is up, pick a sub-optimal best move
+        if (skill.enabled() && skill.time_to_pick(rootDepth))
+            skill.pick_best(rootMoves, multiPV);
 
         // Do we have time for the next iteration? Can we stop searching now?
         if (limits.use_time_management() && !threads.stop && !mainThread->stopOnPonderhit)
@@ -596,6 +660,19 @@ bool Search::Worker::iterative_deepening() {
 
     if (!mainThread)
         return false;
+
+    // If skill level is enabled, swap best PV line with the sub-optimal move
+    if (skill.enabled())
+    {
+        Move bestSkillMove =
+          skill.best != Move::none() ? skill.best : skill.pick_best(rootMoves, multiPV);
+        if (bestSkillMove != Move::none())
+        {
+            Utility::move_to_front(rootMoves,
+                                   [bestSkillMove](const auto& rm) { return rm == bestSkillMove; });
+            uciPvSent = false;
+        }
+    }
 
     mainThread->previousTimeReduction = timeReduction;
 
@@ -700,7 +777,7 @@ Value Search::Worker::search(
     Value bestValue, value, eval, maxValue, probCutBeta;
     bool  givesCheck, improving, priorCapture, opponentWorsening;
     bool  capture, ttCapture;
-    int   priorReduction, staticEvalDiff;
+    int   priorReduction;
     Piece movedPiece;
 
     SearchedList capturesSearched;
@@ -714,10 +791,10 @@ Value Search::Worker::search(
     bestValue     = -VALUE_INFINITE;
     maxValue      = VALUE_INFINITE;
 
-    ss->followPV =
-      rootNode
-      || ((ss - 1)->followPV && static_cast<usize>(ss->ply - 1) < lastIterationIdxPV.size()
-          && (ss - 1)->currentMove == lastIterationIdxPV[ss->ply - 1]);
+    ss->followPV = rootNode
+                || ((ss - 1)->followPV
+                    && (static_cast<usize>(ss->ply - 1) < lastIterationIdxPV.size()
+                        && (ss - 1)->currentMove == lastIterationIdxPV[ss->ply - 1]));
 
     // Check for the available remaining time
     if (is_mainthread())
@@ -763,12 +840,12 @@ Value Search::Worker::search(
 
     assert(0 <= ss->ply && ss->ply < MAX_PLY);
 
-    Square prevSq       = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
-    bestMove            = Move::none();
-    priorReduction      = (ss - 1)->reduction;
-    (ss - 1)->reduction = 0;
-    ss->statScore       = 0;
-    (ss + 2)->cutoffCnt = 0;
+    Square prevSq  = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
+    bestMove       = Move::none();
+    priorReduction = (ss - 1)->reduction;
+    (ss - 1)->reduction        = 0;
+    ss->statScore              = 0;
+    (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto correctionValue = correction_value(*this, pos, ss);
@@ -778,12 +855,10 @@ Value Search::Worker::search(
     posKey                         = pos.key();
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
 
-    assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
-
     ss->ttHit    = ttHit;
-    ttData.move  = rootNode ? rootMoves[pvIdx].pv[0] : ttData.move;
-    ttData.value = value_from_tt(ttData.value, ss->ply, pos.rule60_count());
-    ss->ttPv     = excludedMove ? ss->ttPv : PvNode || ttData.is_pv;
+    ttData.move  = rootNode ? rootMoves[pvIdx].pv[0] : ttHit ? ttData.move : Move::none();
+    ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule60_count()) : VALUE_NONE;
+    ss->ttPv     = excludedMove ? ss->ttPv : PvNode || (ttHit && ttData.is_pv);
     ttCapture    = ttData.move && pos.capture(ttData.move);
 
     // Step 5. Static evaluation of the position
@@ -824,16 +899,13 @@ Value Search::Worker::search(
     // false otherwise. The improving flag is used in various pruning heuristics.
     // Similarly, opponentWorsening is true if our static evaluation is better
     // for us than at the last ply.
-    staticEvalDiff    = is_valid((ss - 1)->staticEval) && is_valid(ss->staticEval)
-                        ? (ss - 1)->staticEval + ss->staticEval
-                        : 0;
     improving         = ss->staticEval > (ss - 2)->staticEval;
-    opponentWorsening = staticEvalDiff > 0;
+    opponentWorsening = ss->staticEval > -(ss - 1)->staticEval;
 
     // Hindsight adjustment of reductions based on static evaluation difference
     if (priorReduction >= 3 && !opponentWorsening)
         depth++;
-    if (priorReduction >= 2 && depth >= 2 && staticEvalDiff > 194)
+    if (priorReduction >= 2 && depth >= 2 && ss->staticEval + (ss - 1)->staticEval > 194)
         depth--;
 
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
@@ -858,8 +930,8 @@ Value Search::Worker::search(
             }
 
             // Partial workaround for the graph history interaction problem.
-            // For high rule60 counts don't produce transposition table cutoffs.
-            if (pos.rule60_count() < 116)
+            // For high 100-move counts don't produce transposition table cutoffs.
+            if (pos.rule60_count() < 192)
             {
                 if (depth >= 7 && ttData.move && pos.legal(ttData.move)
                     && !is_decisive(ttData.value))
@@ -896,10 +968,10 @@ Value Search::Worker::search(
         goto moves_loop;
 
     // Use static evaluation difference to improve quiet move ordering
-    if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture)
+    if (((ss - 1)->currentMove).is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
-        int evalDiff = std::clamp(-staticEvalDiff, -109, 185) + 35;
-        mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiff * 13;
+        int evalDiff = std::clamp(-int((ss - 1)->staticEval + ss->staticEval), -109, 185) + 35;
+        mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiff * 13;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 12;
     }
@@ -1057,7 +1129,7 @@ moves_loop:  // When in check, search starts here
             continue;
 
         // At root obey the "searchmoves" option and skip moves not listed in Root Move List.
-        // In MultiPV mode we also skip PV moves that have already been searched.
+        // In MultiPV mode we also skip PV moves that have been already searched.
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
@@ -1441,8 +1513,8 @@ moves_loop:  // When in check, search starts here
         // If we have an alternative move equal in value to the current bestmove,
         // we sometimes promote it to bestmove by pretending it just exceeds
         // alpha (but not beta).
-        int inc = value == bestValue && ss->ply + 2 >= rootDepth && (int(nodes) & 14) == 0
-               && !is_win(std::abs(value) + 1);
+        int inc = (value == bestValue && ss->ply + 2 >= rootDepth && (int(nodes) & 14) == 0
+                   && !is_win(std::abs(value) + 1));
 
         if (value + inc > bestValue)
         {
@@ -1522,7 +1594,7 @@ moves_loop:  // When in check, search starts here
         update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
                                       scaledBonus * 192 / 16384);
 
-        mainHistory[~us][(ss - 1)->currentMove.raw()] << scaledBonus * 216 / 32768;
+        mainHistory[~us][((ss - 1)->currentMove).raw()] << scaledBonus * 216 / 32768;
 
         if (type_of(pos.piece_on(prevSq)) != PAWN)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << scaledBonus * 244 / 8192;
@@ -1591,7 +1663,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     Key   posKey;
     Move  move, bestMove;
     Value bestValue, value, futilityBase;
-    bool  givesCheck, capture;
+    bool  pvHit, givesCheck, capture;
     int   moveCount;
 
     // Step 1. Initialize node
@@ -1639,10 +1711,10 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     posKey                         = pos.key();
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
 
-    assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
-
     ss->ttHit    = ttHit;
-    ttData.value = value_from_tt(ttData.value, ss->ply, pos.rule60_count());
+    ttData.move  = ttHit ? ttData.move : Move::none();
+    ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule60_count()) : VALUE_NONE;
+    pvHit        = ttHit && ttData.is_pv;
 
     // At non-PV nodes we check for an early TT cutoff
     if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
@@ -1700,7 +1772,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
 
-    Square prevSq = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
+    Square prevSq = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
 
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
@@ -1784,13 +1856,17 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
     }
 
-    // Step 9. Check for mate and stalemate
-    // All legal moves have been searched. A special case: if no legal
-    // moves were found, it is checkmate.
-    if (!moveCount && (ss->inCheck || !MoveList<QUIETS>(pos).size()))
+    // Step 9. Check for mate
+    // In Korean Janggi, pass is always legal when not in check (double-pass is
+    // already handled by rule_judge() above), so stalemate cannot occur.
+    if (!moveCount)
     {
-        assert(!MoveList<ALL>(pos).size());
-        return mated_in(ss->ply);  // Plies to mate from the root
+        if (ss->inCheck)
+        {
+            assert(!MoveList<ALL>(pos).size());
+            return mated_in(ss->ply);  // Plies to mate from the root
+        }
+        assert(MoveList<QUIETS>(pos).size() > 0);
     }
 
     if (!is_decisive(bestValue) && bestValue > beta)
@@ -1798,7 +1874,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 10. Save gathered info in transposition table. The static evaluation
     // is saved as it was before adjustment by correction history.
-    ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv,
+    ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), pvHit,
                    bestValue >= beta ? BOUND_LOWER : BOUND_UPPER, DEPTH_QS, bestMove,
                    unadjustedStaticEval, tt.generation());
 
@@ -1847,13 +1923,13 @@ Value value_from_tt(Value v, int ply, int r60c) {
 
     // Handle win
     if (is_win(v))
-        // Downgrade a potentially false mate score
-        return VALUE_MATE - v > 120 - r60c ? VALUE_MATE_IN_MAX_PLY - 1 : v - ply;
+        // Downgrade a potentially false mate score (Janggi 100-move = 200 halfmove rule)
+        return VALUE_MATE - v > 200 - r60c ? VALUE_MATE_IN_MAX_PLY - 1 : v - ply;
 
     // Handle loss
     if (is_loss(v))
         // Downgrade a potentially false mate score
-        return VALUE_MATE + v > 120 - r60c ? VALUE_MATED_IN_MAX_PLY + 1 : v + ply;
+        return VALUE_MATE + v > 200 - r60c ? VALUE_MATED_IN_MAX_PLY + 1 : v + ply;
 
     return v;
 }
@@ -1871,7 +1947,8 @@ void update_all_stats(const Position& pos,
                       Move            ttMove) {
 
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
-    const Bitboard         threats        = pos.threats_by(ALL_PIECES);
+    const Bitboard         threats =
+      (pos.capture(bestMove) || capturesSearched.size()) ? pos.threats_by(ALL_PIECES) : 0;
 
     int bonus = std::min(161 * depth - 87, 1608) + 331 * (bestMove == ttMove)
               + 32 * (ss - 1)->statScore / 1024;
@@ -1926,7 +2003,7 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
         if (ss->inCheck && i > 2)
             break;
 
-        if ((ss - i)->currentMove.is_ok())
+        if (((ss - i)->currentMove).is_ok())
         {
             auto& historyEntry = (*(ss - i)->continuationHistory)[pc][to];
             if (historyEntry > 0)
@@ -1991,6 +2068,9 @@ void SearchManager::output_pv(Search::Worker&           worker,
                               const ThreadPool&         threads,
                               const TranspositionTable& tt,
                               Depth                     depth) {
+
+    if (!updates.onUpdateFull)
+        return;
 
     const auto nodes     = threads.nodes_searched();
     auto&      rootMoves = worker.rootMoves;

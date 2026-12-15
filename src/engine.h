@@ -63,6 +63,7 @@ class Engine {
 
     ~Engine() { wait_for_search_finished(); }
 
+    u64                                 perft(Depth depth);
     std::variant<u64, PositionSetError> perft(const std::string& fen, Depth depth);
 
     // non blocking call to start searching
@@ -72,9 +73,15 @@ class Engine {
 
     // blocking call to wait for search to finish
     void wait_for_search_finished();
-    // set a new position, moves are in UCI format
+    // set a new position, moves are in UCI/XBoard format
     std::optional<PositionSetError> set_position(const std::string&              fen,
                                                  const std::vector<std::string>& moves);
+
+    // XBoard helpers
+    const Position& get_position() const { return pos; }
+    void            apply_move(Move m);
+    bool            undo_move();
+    std::string     highlight(const std::string& sqStr) const;
 
     // modifiers
 
@@ -103,6 +110,8 @@ class Engine {
 
     const OptionsMap& get_options() const;
     OptionsMap&       get_options();
+    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& get_network() const { return network; }
+    const NumaConfig& get_numa_config() const { return numaContext.get_numa_config(); }
 
     int get_hashfull(int maxAge = 0) const;
 
@@ -120,7 +129,8 @@ class Engine {
 
     NumaReplicationContext numaContext;
 
-    Position pos;
+    Position          pos;
+    std::vector<Move> moveHistory;
 
     OptionsMap                                        options;
     ThreadPool                                        threads;

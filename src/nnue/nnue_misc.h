@@ -19,15 +19,15 @@
 #ifndef NNUE_MISC_H_INCLUDED
 #define NNUE_MISC_H_INCLUDED
 
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
-#include <filesystem>
 
+#include "../evaluate.h"
 #include "../misc.h"
 #include "../types.h"
 #include "nnue_architecture.h"
-#include "../evaluate.h"
 
 namespace Stockfish {
 
@@ -35,19 +35,14 @@ class Position;
 
 namespace Eval::NNUE {
 
-// NNUE file metadata uses fixed string types so it stays trivially copyable and cheap to move
-// around between the engine and the network loader.
 struct EvalFile {
-    // Default net name, will use one of the EvalFileDefaultName* macros defined
-    // in evaluate.h
-    constexpr static std::string_view defaultName = EvalFileDefaultName;
-    // Selected net name, either via uci option or default
+    constexpr static std::string_view    defaultName = EvalFileDefaultName;
     std::optional<std::filesystem::path> current;
-    // Net description extracted from the net file
-    std::string netDescription;
+    std::string                          netDescription;
 };
 
 struct NnueEvalTrace {
+    Value psqt[LayerStacks];
     Value positional[LayerStacks];
     usize correctBucket;
     usize layerStacks;
@@ -58,7 +53,7 @@ struct AccumulatorCaches;
 
 std::string trace(Position& pos, const Network& network, AccumulatorCaches& caches);
 
-}  // namespace Stockfish::Eval::NNUE
+}  // namespace Eval::NNUE
 }  // namespace Stockfish
 
 #endif  // #ifndef NNUE_MISC_H_INCLUDED

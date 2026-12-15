@@ -35,6 +35,7 @@ std::string pretty(Bitboard b);
 
 }  // namespace Stockfish::Bitboards
 
+constexpr Bitboard AllSquares = (Bitboard(1ULL) << 90) - 1;
 constexpr Bitboard Palace = Bitboard(0x70381CULL) << 64 | Bitboard(0xE07038ULL);
 
 constexpr Bitboard FileABB = Bitboard(0x20100ULL) << 64 | Bitboard(0x8040201008040201ULL);
@@ -58,12 +59,10 @@ constexpr Bitboard Rank7BB = Rank0BB << (FILE_NB * 7);
 constexpr Bitboard Rank8BB = Rank0BB << (FILE_NB * 8);
 constexpr Bitboard Rank9BB = Rank0BB << (FILE_NB * 9);
 
-
-constexpr Bitboard PawnFileBB = FileABB | FileCBB | FileEBB | FileGBB | FileIBB;
-constexpr Bitboard HalfBB[2]  = {Rank0BB | Rank1BB | Rank2BB | Rank3BB | Rank4BB,
-                                 Rank5BB | Rank6BB | Rank7BB | Rank8BB | Rank9BB};
-constexpr Bitboard PawnBB[2]  = {HalfBB[BLACK] | ((Rank3BB | Rank4BB) & PawnFileBB),
-                                 HalfBB[WHITE] | ((Rank6BB | Rank5BB) & PawnFileBB)};
+constexpr Bitboard HalfBB[2] = {Rank0BB | Rank1BB | Rank2BB | Rank3BB | Rank4BB,
+                                Rank5BB | Rank6BB | Rank7BB | Rank8BB | Rank9BB};
+constexpr Bitboard PalaceBB[2] = {Palace & HalfBB[WHITE], Palace & HalfBB[BLACK]};
+constexpr Bitboard PawnBB[2]   = {AllSquares, AllSquares};
 
 constexpr auto SquareBB = [] {
     std::array<Bitboard, SQUARE_NB> SquareBB{};
@@ -76,6 +75,14 @@ constexpr Bitboard square_bb(Square s) {
     assert(is_ok(s));
     return SquareBB[s];
 }
+
+constexpr Bitboard WhitePalaceDiagBB = SquareBB[SQ_D0] | SquareBB[SQ_F0] | SquareBB[SQ_E1]
+                                     | SquareBB[SQ_D2] | SquareBB[SQ_F2];
+constexpr Bitboard BlackPalaceDiagBB = SquareBB[SQ_D7] | SquareBB[SQ_F7] | SquareBB[SQ_E8]
+                                     | SquareBB[SQ_D9] | SquareBB[SQ_F9];
+constexpr Bitboard PalaceDiagBB       = WhitePalaceDiagBB | BlackPalaceDiagBB;
+constexpr Bitboard PalaceDiagCenterBB = SquareBB[SQ_E1] | SquareBB[SQ_E8];
+constexpr Bitboard PalaceDiagCornerBB = PalaceDiagBB & ~PalaceDiagCenterBB;
 
 
 // Overloads of bitwise operators between a Bitboard and a Square for testing
@@ -116,8 +123,8 @@ inline constexpr Bitboard shift(Bitboard b, Direction dir) {
          : dir == SOUTH + SOUTH ? b >> u8(NORTH + NORTH)
          : dir == EAST          ? (b & ~FileIBB) << u8(EAST)
          : dir == WEST          ? (b & ~FileABB) >> u8(EAST)
-         : dir == NORTH_EAST    ? (b & ~FileIBB) << u8(NORTH_EAST)
-         : dir == NORTH_WEST    ? (b & ~FileABB) << u8(NORTH_WEST)
+         : dir == NORTH_EAST    ? (b & ~FileIBB & ~Rank9BB) << u8(NORTH_EAST)
+         : dir == NORTH_WEST    ? (b & ~FileABB & ~Rank9BB) << u8(NORTH_WEST)
          : dir == SOUTH_EAST    ? (b & ~FileIBB) >> u8(NORTH_WEST)
          : dir == SOUTH_WEST    ? (b & ~FileABB) >> u8(NORTH_EAST)
                                 : Bitboard(0);

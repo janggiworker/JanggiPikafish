@@ -148,8 +148,16 @@ constexpr Value VALUE_NONE     = 32002;
 constexpr Value VALUE_INFINITE = 32001;
 
 constexpr Value VALUE_MATE             = 32000;
+constexpr Value XBOARD_VALUE_MATE      = 200000;
 constexpr Value VALUE_MATE_IN_MAX_PLY  = VALUE_MATE - MAX_PLY;
 constexpr Value VALUE_MATED_IN_MAX_PLY = -VALUE_MATE_IN_MAX_PLY;
+
+enum Protocol {
+    UCI_PROTOCOL,
+    XBOARD_PROTOCOL
+};
+
+inline Protocol CurrentProtocol = UCI_PROTOCOL;
 
 constexpr bool is_valid(Value value) { return value != VALUE_NONE; }
 
@@ -169,15 +177,14 @@ constexpr Value mate_in(int ply) { return VALUE_MATE - ply; }
 
 constexpr Value mated_in(int ply) { return -VALUE_MATE + ply; }
 
-// In the code, we make the assumption that these values
-// are such that major_material() can be used to uniquely
-// identify the material on the board.
-constexpr Value RookValue    = 1305;
-constexpr Value AdvisorValue = 219;
-constexpr Value CannonValue  = 773;
-constexpr Value PawnValue    = 144;
-constexpr Value KnightValue  = 720;
-constexpr Value BishopValue  = 187;
+// Korean Janggi (janggimodern) MG piece values matching Fairy-Stockfish.
+constexpr Value RookValue    = 1276;
+constexpr Value AdvisorValue = 400;
+constexpr Value CannonValue  = 800;
+constexpr Value PawnValue    = 200;
+constexpr Value KnightValue  = 520;
+constexpr Value BishopValue  = 340;
+constexpr Value PawnValueEg  = 208;  // UCI cp scaling divisor (100 * v / 208)
 
 // clang-format off
 enum PieceType : u8 {
@@ -290,8 +297,9 @@ struct BloomFilter {
 };
 
 // Keep track of what a move changes on the board (used by NNUE)
+// For a Janggi pass move, pc == NO_PIECE and from == to == SQ_NONE.
 struct DirtyPiece {
-    Piece  pc;  // this is never allowed to be NO_PIECE
+    Piece  pc;
     Square from, to;
 
     // if remove_sq is SQ_NONE, remove_pc is allowed to be uninitialized
@@ -299,32 +307,8 @@ struct DirtyPiece {
     Piece  remove_pc;
 };
 
-// Keep track of what threats change on the board (used by NNUE)
-struct DirtyThreat {
-    DirtyThreat() { /* don't initialize data */ }
-    DirtyThreat(Piece pc, Piece threatened_pc, Square pc_sq, Square threatened_sq, bool add) :
-        data((u32(add) << 31) | (pc << 20) | (threatened_pc << 16) | (threatened_sq << 8)
-             | (pc_sq)) {}
-
-    Piece  pc() const { return static_cast<Piece>(data >> 20 & 0xf); }
-    Piece  threatened_pc() const { return static_cast<Piece>(data >> 16 & 0xf); }
-    Square threatened_sq() const { return static_cast<Square>(data >> 8 & 0xff); }
-    Square pc_sq() const { return static_cast<Square>(data & 0xff); }
-    bool   add() const { return data >> 31; }
-
-   private:
-    u32 data;
-};
-
-using DirtyThreatList = ValueList<DirtyThreat, 64>;
-
-struct DirtyThreats {
-    DirtyThreatList list;
-};
-
 struct Dirties {
-    DirtyPiece   dirtyPiece;
-    DirtyThreats dirtyThreats;
+    DirtyPiece dirtyPiece;
 };
 
     #define ENABLE_INCR_OPERATORS_ON(T) \
@@ -410,6 +394,7 @@ class Move {
     }
 
     constexpr bool is_ok() const { return none().data != data && null().data != data; }
+    constexpr bool is_pass() const { return is_ok() && from_sq() == to_sq(); }
 
     static constexpr Move null() { return Move(129); }
     static constexpr Move none() { return Move(0); }
